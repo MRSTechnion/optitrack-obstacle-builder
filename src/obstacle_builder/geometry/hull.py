@@ -4,7 +4,9 @@ Geometry reconstruction from marker positions.
 Pipeline per rigid body:
     1. Take world-frame marker positions (already converted by transform.py)
     2. Transform markers into body-local frame (centred at origin)
-    3. Compute convex hull of local marker positions
+    3. Compute convex hull of local marker positions — or, for a frame
+       (a gate, hoop, arch: see build_frame), one bar between each pair of
+       neighbouring markers, so the opening stays empty
     4. Export hull as STL (vertices centred at origin, body-local axes)
 
 Room boundary pipeline:
@@ -18,7 +20,7 @@ Room boundary pipeline:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +49,37 @@ _WALL_THICKNESS_M = 0.02
 # ---------------------------------------------------------------------------
 
 @dataclass
+class FrameSpec:
+    """
+    A frame obstacle (gate, hoop, arch, window): bars along the markers'
+    outline instead of a solid hull. The markers lie roughly in one plane,
+    one at each corner of the opening, on its inner edge (the outline must
+    be convex).
+
+    width       : bar size in the frame's plane (m), outwards from the
+                  markers — the opening is exactly the markers' outline
+    depth       : bar size across the plane (m)
+    on_edge     : the markers are on a face of the bars, not their centre:
+                  the depth extends from the markers to one side
+    flip        : with on_edge, extend the depth to the other side
+    open_bottom : leave out the lowest side (e.g. a gate's legs on the floor)
+    """
+    width:       float = 0.05
+    depth:       float = 0.05
+    on_edge:     bool  = False
+    flip:        bool  = False
+    open_bottom: bool  = False
+
+    def to_dict(self) -> dict:
+        return {"type": "frame", **asdict(self)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> FrameSpec:
+        fields = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in fields})
+
+
+@dataclass
 class HullResult:
     """
     The reconstructed geometry for one rigid body.
@@ -60,12 +93,23 @@ class HullResult:
                       Usually close to (0,0,0) but not exactly if markers
                       are asymmetrically placed.
     name     : str — rigid body name, becomes the STL filename
+    parts    : convex pieces [(vertices, faces), ...] when the shape is not
+               convex (a frame: one per bar); None when the hull itself is.
+               vertices/faces are then all the pieces together.
+    frame    : the FrameSpec it was built with, or None (a solid hull)
     """
     vertices:        np.ndarray
     faces:           np.ndarray
     volume:          float
     centroid_offset: np.ndarray
     name:            str
+    parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
+    frame:           FrameSpec | None = None
+
+    @property
+    def convex_parts(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """The shape as convex pieces: the parts, or the hull itself."""
+        return self.parts if self.parts else [(self.vertices, self.faces)]
 
     @property
     def bounds(self) -> tuple[np.ndarray, np.ndarray]:
@@ -164,8 +208,9 @@ def build_hull(body: RigidBody) -> HullResult | None:
     try:
         hull = ConvexHull(local_pts)
     except QhullError as e:
-        logger.warning(f"'{body.name}': ConvexHull failed — {e}. "
-                       "Markers may be coplanar or too close together.")
+        reason = str(e).strip().splitlines()[0] if str(e).strip() else "degenerate"
+        logger.warning(f"'{body.name}': no solid hull ({reason}). Markers may be "
+                       "coplanar or too close together — for a gate or hoop, use Shape → Frame.")
         return None
 
     # Validate volume
@@ -199,18 +244,146 @@ def build_hull(body: RigidBody) -> HullResult | None:
     )
 
 
-def build_all_hulls(bodies: list[RigidBody]) -> dict[str, HullResult]:
+def build_all_hulls(
+    bodies: list[RigidBody],
+    frames: dict[str, FrameSpec] | None = None,
+) -> dict[str, HullResult]:
     """
     Build hulls for a list of rigid bodies.
     Returns a dict mapping body name → HullResult.
+    Bodies named in `frames` are built as frames (build_frame).
     Bodies that fail hull computation are skipped (with a warning logged).
     """
+    frames = frames or {}
     results = {}
     for body in bodies:
-        result = build_hull(body)
+        spec = frames.get(body.name)
+        result = build_frame(body, spec) if spec else build_hull(body)
         if result is not None:
             results[body.name] = result
     return results
+
+
+# ---------------------------------------------------------------------------
+# Rigid body → frame (gate, hoop, arch)
+# ---------------------------------------------------------------------------
+
+# A frame's markers further than this from their common plane get a warning
+_FRAME_PLANE_TOL_M = 0.03
+
+
+def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
+    """
+    Build a frame obstacle: a straight bar between each pair of neighbouring
+    markers around the outline, so the opening is empty space.
+
+    The markers are on the inner edge of the opening. They are projected
+    onto their best-fit plane and ordered around their outline (it must be
+    convex; markers inside it are ignored). Each bar extends outwards from
+    the outline by its width, and is lengthened at the corners to meet its
+    neighbour in a mitre, so the corners are closed without sticking out.
+    With spec.open_bottom, the side whose midpoint is lowest in the world is
+    left out, and the bars ending there are not lengthened.
+
+    The plane's normal (the depth direction) is fixed by the markers' layout
+    in the body frame, so it stays the same between captures of the same
+    rigid body; spec.flip turns the depth to the other side.
+
+    Returns None if the frame cannot be built (tracking invalid, fewer than
+    3 markers, or all on a line).
+    """
+    if not body.tracking_valid:
+        logger.warning(f"'{body.name}': skipping frame — tracking invalid.")
+        return None
+    if body.marker_count < 3:
+        logger.warning(f"'{body.name}': a frame needs at least 3 markers "
+                       f"(has {body.marker_count}).")
+        return None
+    if spec.width <= 0 or spec.depth <= 0:
+        raise ValueError(f"'{body.name}': frame width and depth must be positive")
+
+    local = markers_to_local_frame(
+        body.marker_positions, body.position.as_tuple(), body.orientation.as_tuple())
+    world_z = np.asarray(body.marker_positions, dtype=float)[:, 2]
+
+    # Best-fit plane: u, v span it, n is its normal
+    centre = local.mean(axis=0)
+    _, sv, vt = np.linalg.svd(local - centre)
+    if sv[1] < 1e-6:
+        logger.warning(f"'{body.name}': frame markers are on a line — cannot build a frame.")
+        return None
+    u, v, n = vt
+    n = n if n[np.argmax(np.abs(n))] > 0 else -n            # same sign every capture
+    off_plane = np.abs((local - centre) @ n).max()
+    if off_plane > _FRAME_PLANE_TOL_M:
+        logger.warning(f"'{body.name}': frame markers are up to {off_plane * 100:.0f} cm "
+                       "off their common plane; the frame is flattened onto it.")
+
+    # Order around the outline (CCW in the plane)
+    uv = (local - centre) @ np.stack([u, v], axis=1)
+    try:
+        order = ConvexHull(uv).vertices
+    except QhullError:
+        logger.warning(f"'{body.name}': frame markers are on a line — cannot build a frame.")
+        return None
+    if len(order) < len(local):
+        logger.warning(f"'{body.name}': {len(local) - len(order)} marker(s) inside the "
+                       "frame's outline are ignored (the outline must be convex).")
+    corners = centre + uv[order] @ np.stack([u, v])        # projected onto the plane
+
+    k = len(order)
+    sides = [(i, (i + 1) % k) for i in range(k)]
+    if spec.open_bottom:
+        lowest = min(sides, key=lambda e: world_z[order[e[0]]] + world_z[order[e[1]]])
+        sides.remove(lowest)
+    free_ends = set(lowest) if spec.open_bottom else set()
+
+    # Depth along n: centred on the markers, or from them to one side
+    if spec.on_edge:
+        sign = -1.0 if spec.flip else 1.0
+        d0, d1 = sorted((0.0, sign * spec.depth))
+    else:
+        d0, d1 = -spec.depth / 2, spec.depth / 2
+
+    def unit(i, j):
+        return (corners[j] - corners[i]) / np.linalg.norm(corners[j] - corners[i])
+
+    def mitre(i):
+        # Lengthening at corner i so neighbouring outer edges meet: w·tan(turn/2)
+        cos_turn = np.clip(unit((i - 1) % k, i) @ unit(i, (i + 1) % k), -1.0, 1.0)
+        return min(spec.width * np.tan(np.arccos(cos_turn) / 2), 3 * spec.width)
+
+    middle = corners.mean(axis=0)
+    parts = []
+    for a, b in sides:
+        pa, pb = corners[a], corners[b]
+        along = unit(a, b)
+        out = np.cross(n, along)
+        if out @ ((pa + pb) / 2 - middle) < 0:             # outwards, away from the opening
+            out = -out
+        pa = pa if a in free_ends else pa - along * mitre(a)
+        pb = pb if b in free_ends else pb + along * mitre(b)
+        box = np.array([
+            p + out * w + n * d
+            for p in (pa, pb) for w in (0.0, spec.width) for d in (d0, d1)
+        ])
+        parts.append(_extract_hull_mesh(box, ConvexHull(box)))
+
+    vertices = np.vstack([pv for pv, _ in parts])
+    offsets = np.cumsum([0] + [len(pv) for pv, _ in parts[:-1]])
+    faces = np.vstack([pf + o for (_, pf), o in zip(parts, offsets, strict=True)])
+    volume = float(sum(ConvexHull(pv).volume for pv, _ in parts))
+    logger.info(f"'{body.name}': frame OK — {len(parts)} bars, "
+                f"{spec.width * 100:g} × {spec.depth * 100:g} cm")
+    return HullResult(
+        vertices        = vertices,
+        faces           = faces,
+        volume          = volume,
+        centroid_offset = vertices.mean(axis=0),
+        name            = body.name,
+        parts           = parts,
+        frame           = spec,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +572,19 @@ def export_hull_stl(result: HullResult, output_dir: Path) -> Path:
     path = output_dir / f"{result.name}.stl"
     export_stl(result.vertices, result.faces, path)
     return path
+
+
+def export_part_stls(result: HullResult, output_dir: Path) -> list[Path]:
+    """
+    Export a non-convex shape's convex pieces (a frame's bars), one STL each:
+    <name>.part<i>.stl. Returns [] for a convex hull (no parts).
+    """
+    paths = []
+    for i, (verts, faces) in enumerate(result.parts or []):
+        path = output_dir / f"{result.name}.part{i}.stl"
+        export_stl(verts, faces, path)
+        paths.append(path)
+    return paths
 
 
 def export_boundary_stl(result: BoundaryResult, output_dir: Path) -> list[Path]:

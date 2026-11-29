@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,17 +34,20 @@ from stl import mesh as stl_mesh  # numpy-stl
 
 from ..geometry.hull import (
     BoundaryResult,
+    FrameSpec,
     HullResult,
     _triangulate_polygon,
     export_boundary_stl,
     export_hull_stl,
+    export_part_stls,
 )
 from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
 
 logger = logging.getLogger(__name__)
 
 # scene.json schema version — bump when the format changes
-_SCHEMA_VERSION = "1.0"
+# 1.1: optional "shape" and "parts" per model (frame obstacles)
+_SCHEMA_VERSION = "1.1"
 
 
 # ---------------------------------------------------------------------------
@@ -77,23 +83,56 @@ class Session:
 def export_session(
     session:    Session,
     output_dir: Path,
+    name:       str | None = None,
+    *,
+    replace:    bool = False,
+    discard:    Callable[[Path], None] = shutil.rmtree,
 ) -> Path:
     """
-    Export a complete session to disk.
+    Export a complete session to disk, into a folder under output_dir:
+        output_dir/session_YYYYMMDD_HHMMSS/      (default)
+        output_dir/<name>/                       (name given)
 
-    Creates a timestamped subdirectory under output_dir:
-        output_dir/session_YYYYMMDD_HHMMSS/
+    The session is written to a temporary folder next to it and only takes
+    its name once complete, so a failed export leaves nothing behind (and,
+    when replacing, the old session untouched).
 
-    Returns the path of the session directory.
+    Returns the path of the session directory. Raises FileExistsError if a
+    folder of that name exists, unless replace=True: the old folder (with
+    anything else in it) is then passed to `discard` — deleted by default;
+    the GUI moves it to the Trash instead.
 
     Parameters
     ----------
     session    : Session object with all geometry results
-    output_dir : parent directory chosen by the user via the GUI file dialog
+    output_dir : parent directory (created if missing)
+    name       : the session folder's name; default session_<date>_<time>
+    replace    : replace an existing session folder of that name
+    discard    : what to do with the replaced folder
     """
-    # Create timestamped session folder
-    timestamp    = datetime.now().strftime("%Y%m%d_%H%M%S")
-    session_dir  = output_dir / f"session_{timestamp}"
+    if name is None:
+        name = session_folder_name("session", add_time=True)
+    final_dir = Path(output_dir) / name
+    if final_dir.exists() and not replace:
+        raise FileExistsError(f"Session folder already exists: {final_dir}")
+    final_dir.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix=f".{name}.", suffix=".partial", dir=final_dir.parent))
+    try:
+        _write_session(session, work_dir)
+        if final_dir.exists():
+            discard(final_dir)
+            if final_dir.exists():
+                raise OSError(f"Could not remove the old session: {final_dir}")
+        work_dir.rename(final_dir)
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    logger.info(f"Session saved: {final_dir}")
+    return final_dir
+
+
+def _write_session(session: Session, session_dir: Path) -> None:
+    """Write the STLs and scene.json of `session` into the (empty) session_dir."""
     models_dir   = session_dir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
 
@@ -113,7 +152,7 @@ def export_session(
         # (hull vertices are in body-local frame; pose places them in the world)
         position, quaternion = _get_world_pose(body)
 
-        stl_records.append({
+        record = {
             "name":         name,
             "stl":          f"models/{stl_path.name}",
             "position":     _fmt_vec(position),
@@ -122,7 +161,15 @@ def export_session(
             "marker_count": marker_count,
             "hull_volume_m3":    round(hull.volume, 6),
             "dimensions_m": _fmt_vec(hull.dimensions),
-        })
+        }
+        if hull.frame is not None:
+            record["shape"] = {k: (round(v, 6) if isinstance(v, float) else v)
+                               for k, v in hull.frame.to_dict().items()}
+        if hull.parts:
+            # Not convex: its convex pieces too (a frame's bars), for tools
+            # that need convex shapes (MuJoCo, FCL)
+            record["parts"] = [f"models/{p.name}" for p in export_part_stls(hull, models_dir)]
+        stl_records.append(record)
 
     # Boundary STL(s)
     boundary_record = None
@@ -190,12 +237,19 @@ def export_session(
         f"boundary={'yes' if boundary_record else 'no'}"
     )
 
-    return session_dir
-
 
 # ---------------------------------------------------------------------------
 # Session builder — convenience function used by the GUI
 # ---------------------------------------------------------------------------
+
+def session_folder_name(name: str, add_time: bool, when: datetime | None = None) -> str:
+    """e.g. "setupA" → "setupA_20261129_121500" (add_time) or "setupA"."""
+    name = name.strip()
+    if not add_time:
+        return name
+    stamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return f"{name}_{stamp}" if name else stamp
+
 
 def build_session(
     hulls:           dict[str, HullResult],
@@ -369,12 +423,15 @@ def load_session(path: Path) -> LoadedSession:
     for model in scene["models"]:
         name = model["name"]
         verts, faces = _read_stl(session_dir / model["stl"])
+        shape = model.get("shape") or {}
         hulls[name] = HullResult(
             vertices        = verts,
             faces           = faces,
             volume          = float(model.get("hull_volume_m3", 0.0)),
             centroid_offset = verts.mean(axis=0),
             name            = name,
+            parts           = [_read_stl(session_dir / p) for p in model.get("parts", [])] or None,
+            frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
         )
         bodies.append(RigidBody(
             body_id        = len(bodies),

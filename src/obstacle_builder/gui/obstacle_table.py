@@ -75,10 +75,13 @@ class ObstacleTable(QTableWidget):
         hulls:   dict[str, HullResult],
         bodies:  list[RigidBody],
         marker_counts: dict[str, int] | None = None,   # overrides (saved sessions)
+        unbuilt: list[str] = (),   # bodies that could not be built (listed, greyed)
     ):
         """
         Rebuild the table from the current hull results.
         Preserves any renames the user has already made.
+        `unbuilt` rows can be selected (e.g. to make a flat gate a frame) but
+        not renamed.
         """
         # Block signals while rebuilding to avoid spurious itemChanged events
         self.blockSignals(True)
@@ -100,6 +103,26 @@ class ObstacleTable(QTableWidget):
 
             self.insertRow(i)
             self._add_row(i, name, markers, volume_cm3, colour)
+            if hull.frame is not None:                     # a frame: hollow square
+                dot = self.item(i, 0)
+                dot.setText("□")
+                dot.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                dot.setForeground(QBrush(QColor("white")))
+                dot.setToolTip("Frame")
+
+        body_map = {b.name: b for b in bodies}
+        for name in unbuilt:
+            row = self.rowCount()
+            self.insertRow(row)
+            body = body_map.get(name)
+            self._add_row(row, name, body.marker_count if body else 0, "—", "#555555")
+            tip = ("Not built: tracking lost, too few markers, or markers in one plane.\n"
+                   "A gate or hoop: choose Shape → Frame.")
+            for col in range(self.columnCount()):
+                item = self.item(row, col)
+                item.setToolTip(tip)
+                item.setForeground(QBrush(QColor("gray")))
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
         self.blockSignals(False)
 
@@ -131,7 +154,7 @@ class ObstacleTable(QTableWidget):
         row:        int,
         name:       str,
         markers:    int,
-        volume_cm3: float,
+        volume_cm3: float | str,
         colour:     str,
     ):
         # Colour dot cell (not editable)

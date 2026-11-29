@@ -56,6 +56,29 @@ marker's height around obstacles.
    times. Place markers on the sides facing the camera ring, not on the
    bottom face of the obstacle.
 
+## Frames: gates, hoops, arches
+
+A convex hull always fills the space between the markers, so a gate built
+as a solid would have no opening. Build it as a **frame** instead (in the
+tool: select it, then **Shape → Frame**), and place the markers differently:
+
+- **One marker at each corner of the opening, on its inner edge** (the side
+  facing the hole), e.g. a gate with a chamfered top: the two feet, the two
+  shoulders and the two top corners (6 markers). A hoop: 6–8 markers around
+  the inside of the ring. The bars' width is built **outwards** from the
+  markers, so the opening is exactly the markers' outline.
+- **All in about one plane** (within ~3 cm). Coplanar markers are what a
+  frame needs, unlike a solid obstacle.
+- **The outline must be convex.** Markers inside it are ignored; an L- or
+  S-shaped frame cannot be built.
+- **At least 3 markers**, not all on a line.
+
+The bars run straight between neighbouring markers, so a curved hoop
+becomes a polygon: more markers follow the curve more closely. Markers on
+the front or back face of the bars are easier to attach than at their
+centre: choose *Markers on: Bar face* (and *Flip side* if the depth comes
+out on the wrong side).
+
 ## Defining the rigid body in Motive
 
 1. Place the obstacle in the capture area with markers attached.

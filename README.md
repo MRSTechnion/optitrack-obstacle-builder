@@ -48,6 +48,18 @@ python scripts/run.py
   4 cameras) and try the tool without OptiTrack; untick to remove it. It is
   not a saved session.
 
+- **Export…** (bottom of the sidebar, or File → Export scene…, Ctrl+S) — save
+  the session: choose the folder (remembered), a name (with the date and time
+  added unless you untick it), optional notes saved in `scene.json`, and
+  whether to also write a Gazebo world and an OctoMap. To update a session,
+  export again under its name: after you confirm, the new session replaces
+  it and the old folder (with anything you added to it) goes to the Trash.
+  The new session is complete before the old one is moved, so a failed
+  export changes nothing.
+
+The sidebar's sections (Room boundary, Obstacles, Shape) collapse by clicking
+their title, and the sidebar scrolls and can be dragged wider.
+
 Connecting to OptiTrack, opening a session and the mock scene replace each
 other — only one is shown at a time. The dot in the toolbar shows which:
 green = live OptiTrack, amber = mock scene, blue = saved session.
@@ -79,6 +91,29 @@ Before connecting, check these in Motive:
 
 The rigid body names in Motive become the obstacle names and STL file names
 (they can be renamed in the tool before export).
+
+## Gates and hoops (frame obstacles)
+
+An obstacle is normally **solid**: the space its markers enclose. For a gate,
+hoop, arch or window, whose opening must stay free, select it in the
+Obstacles table and choose **Frame** in the **Shape** panel under it. The
+obstacle becomes a bar between each pair of neighbouring markers around its
+outline, and the opening is empty space. Frames show a □ in the table.
+
+- **Width / Depth:** the bars' size in the frame's plane and across it. The width extends **outwards** from the markers, so the opening is
+  exactly the markers' outline.
+- **Markers on:** *Bar centre* centres the depth on the markers; *Bar face*
+  is for markers stuck on the front or back of the bars, so the depth
+  extends from them to one side. **Flip side** chooses which side.
+- **Open bottom:** leaves out the lowest side, e.g. a gate whose legs
+  stand on the floor. Otherwise the outline is closed (a hoop, a window).
+
+Place one marker at each corner of the **opening, on its inner edge**, all in
+about one plane; the outline must be convex (a rectangle, arch, hoop,
+trapezoid, not an L). Changes apply at once and show in the 3D view. The shape is saved in the
+session and used by every export (each bar is a separate convex part, so
+MuJoCo, Gazebo and the collision layer keep the opening free). See
+`docs/marker_placement_guide.md`.
 
 ## Room boundary
 
@@ -148,7 +183,7 @@ obstacle-builder-gazebo ~/scenes/session_20261112_103000
 gz sim ~/scenes/session_20261112_103000/world.sdf
 ```
 
-Or tick **Also write Gazebo world** in the Export panel to get it with every
+Or tick **Gazebo world** under *Also write* in the Export dialog to get it with every
 export. `world.sdf` is written into the session folder (mesh paths are relative, so
 the folder can be moved or shared). Every obstacle is a static model whose
 STL is used for both the look and the collisions; the boundary floor is
@@ -250,7 +285,7 @@ particular. Turn a session into one:
 obstacle-builder-octomap ~/scenes/session_20261112_103000      # → octomap.bt
 ```
 
-Or tick **Also write OctoMap** in the Export panel. The map is written into
+Or tick **OctoMap** under *Also write* in the Export dialog. The map is written into
 the session folder, in the session's frame (Z-up, metres, OptiTrack origin),
 with 5 cm voxels (`-r` to change). Each voxel is:
 
@@ -374,7 +409,9 @@ floor, since the lowest markers sit a little above it. See the guide's
 
 ## Output structure
 
-Each export creates a session folder inside the directory you choose:
+Each export creates a session folder inside the directory you choose, named
+`<name>_YYYYMMDD_HHMMSS` (default name `session`), or just `<name>` with
+*Add date and time* unticked:
 
 ```text
 <chosen directory>/
@@ -384,8 +421,8 @@ Each export creates a session folder inside the directory you choose:
     │   ├── <obstacle>.stl      one per obstacle: convex hull, body-local frame
     │   ├── boundary.stl        floor polygon of the room boundary
     │   └── boundary_wall_N.stl wall panels (only with "Generate walls")
-    ├── world.sdf               Gazebo world (only with "Also write Gazebo world")
-    ├── octomap.bt              3D occupancy map (only with "Also write OctoMap")
+    ├── world.sdf               Gazebo world (only with "Also write: Gazebo world")
+    ├── octomap.bt              3D occupancy map (only with "Also write: OctoMap")
     └── mujoco.xml              MuJoCo scene (only from obstacle-builder-mujoco)
 ```
 

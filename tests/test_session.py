@@ -85,3 +85,33 @@ def test_only_z_up_sessions_are_accepted(exported):
     scene_path.write_text(json.dumps(scene))
     with pytest.raises(ValueError, match="z_up"):
         load_session(session_dir)
+
+
+def test_export_replace_is_all_or_nothing(tmp_path):
+    """Replacing writes the new session first; a failure leaves the old one untouched."""
+    import pytest
+
+    from obstacle_builder.scene import scene_writer
+    from obstacle_builder.scene.scene_writer import build_session, export_session
+
+    session = build_session({}, None, [], notes="old")
+    old = export_session(session, tmp_path, name="setupA")
+    with pytest.raises(FileExistsError):
+        export_session(session, tmp_path, name="setupA")
+
+    def broken(*a, **k):
+        raise RuntimeError("disk full")
+    orig = scene_writer._write_session
+    scene_writer._write_session = broken
+    try:
+        with pytest.raises(RuntimeError):
+            export_session(build_session({}, None, [], notes="new"), tmp_path,
+                           name="setupA", replace=True)
+    finally:
+        scene_writer._write_session = orig
+    assert '"old"' in (old / "scene.json").read_text()
+    assert [p.name for p in tmp_path.iterdir()] == ["setupA"]       # no temporary folder
+
+    new = export_session(build_session({}, None, [], notes="new"), tmp_path,
+                         name="setupA", replace=True)
+    assert new == old and '"new"' in (new / "scene.json").read_text()

@@ -90,12 +90,13 @@ def write_mjcf(
     used = {el.get("name") for el in root.iter() if el.get("name")}
     for i, body in enumerate(loaded.bodies):
         rgba = (*_PALETTE[i % len(_PALETTE)], 1.0)
-        _add_static_body(asset, worldbody, used, body.name, loaded.hulls[body.name].vertices,
+        parts = [verts for verts, _faces in loaded.hulls[body.name].convex_parts]
+        _add_static_body(asset, worldbody, used, body.name, parts,
                          body.position.as_tuple(), body.orientation.as_tuple(), rgba)
 
     if walls and loaded.boundary is not None:
         for j, (verts, _faces) in enumerate(loaded.boundary.wall_meshes):
-            _add_static_body(asset, worldbody, used, f"boundary_wall_{j}", verts,
+            _add_static_body(asset, worldbody, used, f"boundary_wall_{j}", [verts],
                              (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), _WALL_RGBA)
 
     ET.indent(root, space="  ")
@@ -127,16 +128,25 @@ def _new_scene(name: str, *, floor: bool) -> ET.Element:
     return root
 
 
-def _add_static_body(asset, worldbody, used, name, vertices, position, quat_xyzw, rgba):
+def _add_static_body(asset, worldbody, used, name, parts, position, quat_xyzw, rgba):
+    """
+    One static body with a mesh geom per convex part. MuJoCo collides with
+    the convex hull of each mesh, so a non-convex obstacle (a frame) must
+    come as its convex pieces (its bars) to keep its opening empty.
+    """
     name = _unique(_sdf_name(name), used)
-    mesh_name = _unique(f"{name}_hull", used)
-    verts = np.asarray(vertices, dtype=float)
-    ET.SubElement(asset, "mesh", name=mesh_name,
-                  vertex=" ".join(f"{v:.6g}" for v in verts.ravel()))
     qx, qy, qz, qw = quat_xyzw
     body = ET.SubElement(worldbody, "body", name=name,
                          pos=_fmt(*position), quat=_fmt(qw, qx, qy, qz))   # MuJoCo: w first
-    ET.SubElement(body, "geom", name=name, type="mesh", mesh=mesh_name, rgba=_fmt(*rgba))
+    for i, vertices in enumerate(parts):
+        suffix = "" if len(parts) == 1 else f"_{i}"
+        mesh_name = _unique(f"{name}_hull{suffix}", used)
+        verts = np.asarray(vertices, dtype=float)
+        ET.SubElement(asset, "mesh", name=mesh_name,
+                      vertex=" ".join(f"{v:.6g}" for v in verts.ravel()))
+        geom_name = name if len(parts) == 1 else _unique(f"{name}{suffix}", used)
+        ET.SubElement(body, "geom", name=geom_name, type="mesh", mesh=mesh_name,
+                      rgba=_fmt(*rgba))
 
 
 def _read_base_scene(path: Path) -> ET.Element:

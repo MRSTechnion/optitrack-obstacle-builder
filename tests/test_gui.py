@@ -5,6 +5,7 @@ GUI behaviour tests (headless: Qt offscreen platform). No hardware.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,8 +24,14 @@ def app():
 
 
 @pytest.fixture
-def win(app):
-    w = MainWindow()
+def settings(tmp_path_factory):
+    from PyQt6.QtCore import QSettings
+    return QSettings(str(tmp_path_factory.mktemp("settings") / "s.ini"), QSettings.Format.IniFormat)
+
+
+@pytest.fixture
+def win(app, settings):
+    w = MainWindow(settings)
     yield w
     w._clear_scene()
     w.deleteLater()
@@ -95,35 +102,30 @@ def test_rename_keeps_pose_in_viewport(win):
 
 
 @pytest.mark.parametrize("with_gazebo", [False, True])
-def test_export_optionally_writes_gazebo_world(win, tmp_path, monkeypatch, with_gazebo):
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: None)
+def test_export_optionally_writes_gazebo_world(win, tmp_path, with_gazebo):
+    from obstacle_builder.gui.export_dialog import ExportOptions
     win._act_mock.trigger()
-    win._chk_gazebo.setChecked(with_gazebo)
-    win._on_export()
+    win.export_to(ExportOptions(tmp_path, gazebo=with_gazebo))
     session_dir = next(tmp_path.glob("session_*"))
     assert (session_dir / "scene.json").exists()
     assert (session_dir / "world.sdf").exists() == with_gazebo
 
 
-def test_axis_option_hidden_and_z_up(win, tmp_path, monkeypatch):
+def test_axis_option_hidden_and_z_up(win, tmp_path):
+    from obstacle_builder.gui.export_dialog import ExportOptions
     assert win._convention_group.isHidden()          # isVisible() is False for any unshown window
     assert win._radio_zup.isChecked()
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: None)
     win._act_mock.trigger()
-    win._on_export()
+    win.export_to(ExportOptions(tmp_path))
     import json
     scene = json.loads(next(tmp_path.glob("session_*/scene.json")).read_text())
     assert scene["convention"] == "z_up"
 
 
-def test_export_optionally_writes_octomap(win, tmp_path, monkeypatch):
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: None)
+def test_export_optionally_writes_octomap(win, tmp_path):
+    from obstacle_builder.gui.export_dialog import ExportOptions
     win._act_mock.trigger()
-    win._chk_octomap.setChecked(True)
-    win._on_export()
+    win.export_to(ExportOptions(tmp_path, octomap=True))
     assert (next(tmp_path.glob("session_*")) / "octomap.bt").exists()
 
 
@@ -163,7 +165,7 @@ def test_reconstruct_all_in_place(win, tmp_path):
     assert win._act_reconstruct.isEnabled()
     assert win.start_reconstruction(session_dir)
     assert not win._recon_group.isHidden()
-    assert win._obstacles_group.isHidden() and win._export_group.isHidden()
+    assert win._obstacles_group.isHidden() and win._btn_export.isHidden()
     assert not win._btn_refresh.isEnabled() and not win._btn_export.isEnabled()
     assert win._recon_summary.text() == "All 3 in place"
     assert set(win._viewport._targets) == set(win._hulls)
@@ -305,3 +307,132 @@ def test_gtk3_wayland_workaround(monkeypatch, env, expected):
     monkeypatch.setattr(main_window.sys, "platform", "linux")
     main_window._avoid_gtk3_wayland_crash(env)
     assert env.get("GDK_BACKEND") == expected
+
+
+# ---------------------------------------------------------------------------
+# Obstacle shape (solid / frame)
+# ---------------------------------------------------------------------------
+
+def test_shape_panel_builds_a_frame_and_back(win, tmp_path):
+    from obstacle_builder.geometry.hull import FrameSpec
+    win._act_mock.trigger()
+    panel = win._shape_panel
+    assert not panel.isEnabled()                             # nothing selected
+    win._obstacle_table.select_by_name("ramp_a")
+    assert panel.isEnabled() and panel.spec() is None
+
+    panel._frame.setChecked(True)                            # applied at once
+    assert win._hulls["ramp_a"].frame == FrameSpec() and win._hulls["ramp_a"].parts
+    panel._open.setChecked(True)
+    panel._depth.setValue(10.0)
+    spec = FrameSpec(depth=0.10, open_bottom=True)
+    assert win._hulls["ramp_a"].frame == spec
+    assert win._obstacle_table.item(win._obstacle_table._name_to_row["ramp_a"], 0).text() == "□"
+    assert win._selected_obstacle == "ramp_a" and panel.isEnabled()
+
+    win._obstacle_table.select_by_name("pillar_1")           # the panel follows the selection
+    assert panel.spec() is None
+    win._obstacle_table.select_by_name("ramp_a")
+    assert panel.spec() == spec
+
+    win._obstacle_table.item(win._obstacle_table._name_to_row["ramp_a"], 1).setText("gate")
+    assert win._frames == {"gate": spec}                     # the shape follows a rename
+
+    import json
+    session_dir = export_session(
+        build_session(win._hulls, win._boundary, win._world_frame.rigid_bodies), tmp_path)
+    model = next(m for m in json.loads((session_dir / "scene.json").read_text())["models"]
+                 if m["name"] == "gate")
+    assert model["shape"]["type"] == "frame" and model["parts"]
+
+    win.open_session(session_dir)                            # saved: shown, not editable
+    assert win._hulls["gate"].frame == spec
+    win._obstacle_table.select_by_name("gate")
+    assert panel.spec() == spec and not panel.isEnabled()
+
+
+def test_shape_panel_back_to_solid(win):
+    win._act_mock.trigger()
+    win._obstacle_table.select_by_name("ramp_a")
+    win._shape_panel._frame.setChecked(True)
+    win._shape_panel._solid.setChecked(True)
+    assert win._frames == {} and win._hulls["ramp_a"].frame is None
+
+
+def test_export_names_remembered_options_and_no_overwrite(win, tmp_path, settings, monkeypatch):
+    from obstacle_builder.gui.export_dialog import ExportDialog, ExportOptions
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a, **k: None)
+    win._act_mock.trigger()
+    assert win._act_export.isEnabled() and win._btn_export.isEnabled()
+
+    opts = ExportOptions(tmp_path, name="setupA", add_time=False, notes="gate test", gazebo=True)
+    session_dir = win.export_to(opts)
+    assert session_dir == tmp_path / "setupA"
+    import json
+    assert json.loads((session_dir / "scene.json").read_text())["notes"] == "gate test"
+    assert win.export_to(opts) is None                       # not replaced unless asked
+    assert opts.problem() is None and opts.replaces()
+
+    # Replace: the new session takes the name, the old folder goes to the Trash
+    trashed = []
+    from obstacle_builder.gui import main_window
+    monkeypatch.setattr(main_window, "_move_to_trash",      # not the real Trash in tests
+                        lambda path: (trashed.append(path), shutil.rmtree(path)))
+    (session_dir / "my_notes.txt").write_text("mine")
+    again = win.export_to(ExportOptions(tmp_path, name="setupA", add_time=False), replace=True)
+    assert again == session_dir and trashed == [session_dir]
+    assert not (again / "my_notes.txt").exists() and not (again / "world.sdf").exists()
+    assert json.loads((again / "scene.json").read_text())["notes"] == ""
+    assert not list(tmp_path.glob(".*partial"))               # no temporary folder left
+
+    stamped = win.export_to(ExportOptions(tmp_path, name="setupA", add_time=True))
+    assert stamped.name.startswith("setupA_2") and len(stamped.name) == len("setupA_20261129_121500")
+
+    # The dialog opens with what was used last (notes start empty)
+    d = ExportDialog(win._export_defaults())
+    o = d.options()
+    assert (o.folder, o.name, o.add_time, o.gazebo, o.notes) == (tmp_path, "setupA", True, False, "")
+    d._add_time.setChecked(False)
+    assert d._buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).isEnabled()
+    assert "Replaces the existing session" in d._preview.text()
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question",       # "Replace?" → No
+                        lambda *a, **k: QtWidgets.QMessageBox.StandardButton.No)
+    d.accept()
+    assert d.result() != ExportDialog.DialogCode.Accepted       # stays open
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question",
+                        lambda *a, **k: QtWidgets.QMessageBox.StandardButton.Yes)
+    d.accept()
+    assert d.result() == ExportDialog.DialogCode.Accepted
+    d._name.setText("bad/name")
+    assert "cannot start with . or contain" in d._preview.text()
+
+
+def test_sidebar_sections_collapse_and_are_remembered(app, settings):
+    w = MainWindow(settings)
+    assert w._boundary_section.is_expanded()
+    w._boundary_section.set_expanded(False)
+    assert w._boundary_group.isHidden()
+    w2 = MainWindow(settings)                                # next run
+    assert not w2._boundary_section.is_expanded()
+    assert w2._obstacles_group.is_expanded()
+    for x in (w, w2):
+        x.deleteLater()
+
+
+def test_flat_gate_is_listed_and_can_become_a_frame(win):
+    """Markers in one plane give no solid: the body is listed (greyed) so it can be a frame."""
+    from obstacle_builder.natnet.types import Marker, Quaternion, RigidBody, Vector3
+    win._act_mock.trigger()
+    pts = [(-0.8, 1, 0.02), (-0.8, 1, 1.2), (0.8, 1, 1.2), (0.8, 1, 0.02)]
+    win._world_frame.rigid_bodies.append(RigidBody(
+        9, "flat_gate", Vector3(0, 1, 0.6), Quaternion(0, 0, 0, 1),
+        [Marker(i, Vector3(*p)) for i, p in enumerate(pts)]))
+    win._rebuild_geometry()
+    assert "flat_gate" not in win._hulls and "flat_gate" in win._skipped_bodies
+    row = win._obstacle_table._name_to_row["flat_gate"]
+    assert win._obstacle_table.item(row, 3).text() == "—"
+    win._obstacle_table.select_by_name("flat_gate")
+    assert win._shape_panel.isEnabled()
+    win._shape_panel._frame.setChecked(True)
+    assert win._hulls["flat_gate"].frame is not None
+    assert win._obstacle_table.item(win._obstacle_table._name_to_row["flat_gate"], 0).text() == "□"

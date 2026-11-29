@@ -145,10 +145,12 @@ class CollisionWorld:
         world = cls()
 
         for body in s.bodies:
-            world.add_convex(
-                body.name, s.hulls[body.name].vertices,
-                body.position.as_tuple(), body.orientation.as_tuple(),
-            )
+            # A frame is several convex bars, all under the obstacle's name
+            for verts, _faces in s.hulls[body.name].convex_parts:
+                world.add_convex(
+                    body.name, verts,
+                    body.position.as_tuple(), body.orientation.as_tuple(),
+                )
 
         b = s.boundary
         if b is not None:
@@ -195,8 +197,8 @@ class CollisionWorld:
 
     @property
     def names(self) -> list[str]:
-        """Names of the solid objects."""
-        return [name for name, _ in self._objects]
+        """Names of the solid objects (a frame's bars share one name, listed once)."""
+        return list(dict.fromkeys(name for name, _ in self._objects))
 
     # -- queries -------------------------------------------------------------
 

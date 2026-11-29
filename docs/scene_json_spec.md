@@ -21,7 +21,7 @@ orientations and meshes in a session use it. The
 
 ```json
 {
-  "version": "1.0",
+  "version": "1.1",
   "convention": "z_up",
   "origin": "optitrack",
   "units": "metres",
@@ -63,6 +63,29 @@ orientations and meshes in a session use it. The
   }
 }
 ```
+
+## Frame obstacles (`shape`, `parts`)
+
+A model built as a frame (a gate or hoop; version 1.1) has two more keys:
+
+```json
+"shape": {"type": "frame", "width": 0.05, "depth": 0.05,
+          "on_edge": false, "flip": false, "open_bottom": true},
+"parts": ["models/gate.part0.stl", "models/gate.part1.stl", "..."]
+```
+
+- `shape` — how it was built: bar `width` (in the frame's plane, outwards
+  from the markers, which mark the opening's edge) and `depth` (across it)
+  in metres; `on_edge` = markers on a face of the bars
+  (the depth extends to one side, the other with `flip`); `open_bottom` =
+  the lowest side left out.
+- `parts` — its convex pieces, one STL per bar, in the same body frame as
+  `stl`. `stl` is the whole frame (all bars, not convex): use it to draw the
+  obstacle, and the parts wherever a convex shape is needed (MuJoCo, FCL,
+  most physics engines), so the opening stays free.
+
+Models without `shape` are solid convex hulls. Readers of version 1.0
+files need no change.
 
 ## The `boundary` object
 

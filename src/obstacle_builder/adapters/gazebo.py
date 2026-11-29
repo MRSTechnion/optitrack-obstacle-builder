@@ -163,6 +163,7 @@ def build_world_xml(
         _add_static_mesh_model(
             world, name, xyz, rpy, uri(model["stl"]),
             rgba=(*rgb, 1.0), collision=True,
+            collision_uris=[uri(p) for p in model.get("parts", [])],
         )
 
     rec = scene.get("boundary")
@@ -206,14 +207,21 @@ def scene_path_hint(session_dir: Path) -> str:
 # SDF building blocks
 # ---------------------------------------------------------------------------
 
-def _add_static_mesh_model(world, name, xyz, rpy, mesh_uri, *, rgba, collision):
+def _add_static_mesh_model(world, name, xyz, rpy, mesh_uri, *, rgba, collision,
+                           collision_uris=()):
+    """
+    collision_uris: convex pieces to collide with instead of the whole mesh
+    (a frame's bars) — physics engines handle convex shapes best.
+    """
     model = ET.SubElement(world, "model", name=name)
     ET.SubElement(model, "static").text = "true"
     ET.SubElement(model, "pose").text = _fmt(*xyz, *rpy)
     link = ET.SubElement(model, "link", name="link")
     if collision:
-        col = ET.SubElement(link, "collision", name="collision")
-        _mesh_geometry(col, mesh_uri)
+        for i, col_uri in enumerate(collision_uris or [mesh_uri]):
+            col = ET.SubElement(link, "collision",
+                                name="collision" if not collision_uris else f"collision_{i}")
+            _mesh_geometry(col, col_uri)
     vis = ET.SubElement(link, "visual", name="visual")
     _mesh_geometry(vis, mesh_uri)
     mat = ET.SubElement(vis, "material")

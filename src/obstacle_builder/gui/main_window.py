@@ -34,14 +34,15 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QAction, QCloseEvent, QIcon, QPixmap
+from PyQt6.QtCore import QFile, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -50,6 +51,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStatusBar,
@@ -59,7 +61,13 @@ from PyQt6.QtWidgets import (
 
 from ..adapters import gazebo
 from ..adapters import octomap as octomap_adapter
-from ..geometry.hull import BOUNDARY_BODY_NAME, build_all_hulls, build_boundary, build_hull
+from ..geometry.hull import (
+    BOUNDARY_BODY_NAME,
+    FrameSpec,
+    build_all_hulls,
+    build_boundary,
+    build_hull,
+)
 from ..geometry.transform import convert_frame
 from ..natnet.client import DEFAULT_SERVER_IP, MockNatNetConnection, NatNetConnection
 from ..natnet.types import Frame
@@ -73,9 +81,12 @@ from ..reconstruct import (
     targets_from_session,
 )
 from ..scene.scene_writer import build_session, export_session, load_session
+from .collapsible import CollapsibleSection
 from .doc_viewer import GUIDES, DocViewer, open_guide
+from .export_dialog import ExportDialog, ExportOptions
 from .obstacle_table import ObstacleTable
 from .placement_table import STATUS_COLOURS, PlacementTable
+from .shape_panel import ShapePanel
 from .viewport import Viewport3D
 
 logger = logging.getLogger(__name__)
@@ -140,11 +151,13 @@ class MainWindow(QMainWindow):
     # Emitted whenever geometry is rebuilt — Viewport subscribes to this
     geometry_updated = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, settings: QSettings | None = None):
         super().__init__()
         self.setWindowTitle("OptiTrack Obstacle Builder")
         self.setWindowIcon(QIcon(str(RESOURCES / "mrs_icon.png")))
-        self.resize(1280, 800)
+        self.resize(1360, 860)
+        # Remembered between runs: export folder and options, open sections
+        self._settings = settings or QSettings("MRSTechnion", "optitrack-obstacle-builder")
 
         # --- State ----------------------------------------------------------
         self._client: NatNetConnection | MockNatNetConnection | None = None
@@ -152,6 +165,8 @@ class MainWindow(QMainWindow):
         self._world_frame: Frame | None = None   # converted Z-up/Y-up frame
         self._hulls  = {}          # name → HullResult
         self._skipped_bodies: list[str] = []   # streamed bodies with no hull
+        self._frames: dict[str, FrameSpec] = {}   # obstacles built as frames (name → spec)
+        self._selected_obstacle: str | None = None
         self._boundary = None      # BoundaryResult or None
         # A saved session opened with File → Open session (read-only view)
         self._session = None       # LoadedSession or None
@@ -200,8 +215,10 @@ class MainWindow(QMainWindow):
         sidebar = self._build_sidebar()
         splitter.addWidget(sidebar)
 
-        splitter.setStretchFactor(0, 3)   # viewport gets 3× space
-        splitter.setStretchFactor(1, 1)   # sidebar fixed ~280 px
+        splitter.setStretchFactor(0, 1)   # the 3D view takes any extra space
+        splitter.setStretchFactor(1, 0)
+        splitter.setCollapsible(1, False)
+        splitter.setSizes([1040, 320])    # the sidebar can be dragged wider
 
         root_layout.addWidget(splitter, stretch=1)
 
@@ -255,39 +272,78 @@ class MainWindow(QMainWindow):
         return bar
 
     def _build_sidebar(self) -> QWidget:
-        sidebar = QWidget()
-        sidebar.setFixedWidth(280)
-        layout = QVBoxLayout(sidebar)
+        """
+        Collapsible sections in a scrolling panel (like Blender's Properties
+        editor), with the Export button pinned below them.
+        """
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        layout.setSpacing(8)
 
         self._convention_group = self._build_convention_group()
-        self._boundary_group   = self._build_boundary_group()
         layout.addWidget(self._convention_group)
         # Everything is Z-up (Motive already streams Z-up). The Y-up export
         # option is hidden, not removed: setVisible(True) brings it back.
         # Note: the boundary is built assuming Z-up, so re-enabling Y-up
         # would need build_boundary() to handle it first.
         self._convention_group.setVisible(False)
-        layout.addWidget(self._boundary_group)
 
-        # Obstacle table takes remaining space
-        self._obstacles_group = QGroupBox("Obstacles")
-        obs_layout = QVBoxLayout(self._obstacles_group)
+        self._boundary_group = self._build_boundary_group()
+        self._boundary_section = self._section("Room boundary", "boundary", self._boundary_group)
+        layout.addWidget(self._boundary_section)
+
         self._obstacle_table = ObstacleTable(self)
+        self._obstacle_table.setMinimumHeight(170)
         self._obstacle_table.selection_changed.connect(self._on_obstacle_selected)
         self._obstacle_table.name_changed.connect(self._on_obstacle_renamed)
-        obs_layout.addWidget(self._obstacle_table)
+        self._obstacles_group = self._section("Obstacles", "obstacles", self._obstacle_table)
         layout.addWidget(self._obstacles_group, stretch=1)
 
-        # Shown instead of Obstacles + Export while reconstructing
+        # How the selected obstacle is built (solid / frame), applied live
+        self._shape_panel = ShapePanel(self)
+        self._shape_panel.spec_changed.connect(self._on_shape_changed)
+        self._shape_section = self._section("Shape", "shape", self._shape_panel)
+        layout.addWidget(self._shape_section)
+
+        # Shown instead of Obstacles + Shape while reconstructing
         self._recon_group = self._build_reconstruct_group()
         self._recon_group.setVisible(False)
         layout.addWidget(self._recon_group, stretch=1)
+        layout.addStretch()
 
-        self._export_group = self._build_export_group()
-        layout.addWidget(self._export_group)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._btn_export = QPushButton("Export…")
+        self._btn_export.setToolTip("Save the session: STLs + scene.json (File → Export scene…)")
+        self._btn_export.setFixedHeight(36)
+        font = self._btn_export.font()
+        font.setBold(True)
+        self._btn_export.setFont(font)
+        self._btn_export.clicked.connect(self._on_export)
+
+        sidebar = QWidget()
+        sidebar.setMinimumWidth(290)
+        outer = QVBoxLayout(sidebar)
+        outer.setContentsMargins(0, 0, 0, 8)
+        outer.addWidget(scroll, stretch=1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(8, 0, 8, 0)
+        bottom.addWidget(self._btn_export)
+        outer.addLayout(bottom)
         return sidebar
+
+    def _section(self, title: str, key: str, content: QWidget) -> CollapsibleSection:
+        """A collapsible sidebar section that remembers whether it was open."""
+        expanded = self._settings.value(f"sidebar/{key}_expanded", True, type=bool)
+        section = CollapsibleSection(title, content, expanded=expanded)
+        section.toggled.connect(
+            lambda on: self._settings.setValue(f"sidebar/{key}_expanded", on))
+        return section
 
     def _build_convention_group(self) -> QGroupBox:
         group = QGroupBox("Coordinate frame")
@@ -305,9 +361,10 @@ class MainWindow(QMainWindow):
 
         return group
 
-    def _build_boundary_group(self) -> QGroupBox:
-        group = QGroupBox("Room boundary")
+    def _build_boundary_group(self) -> QWidget:
+        group = QWidget()
         layout = QVBoxLayout(group)
+        layout.setContentsMargins(8, 0, 0, 0)
 
         # Source selector
         source_row = QHBoxLayout()
@@ -417,45 +474,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._btn_recon_stop)
         return group
 
-    def _build_export_group(self) -> QGroupBox:
-        group = QGroupBox("Export")
-        layout = QVBoxLayout(group)
-
-        # Optional notes field
-        layout.addWidget(QLabel("Notes (optional):"))
-        self._notes_input = QLineEdit()
-        self._notes_input.setPlaceholderText("e.g. experiment setup A")
-        layout.addWidget(self._notes_input)
-
-        self._chk_gazebo = QCheckBox("Also write Gazebo world")
-        self._chk_gazebo.setToolTip(
-            "Write world.sdf into the session folder (run it with: gz sim world.sdf).\n"
-            "Same as running obstacle-builder-gazebo on the session afterwards."
-        )
-        layout.addWidget(self._chk_gazebo)
-
-        self._chk_octomap = QCheckBox("Also write OctoMap")
-        self._chk_octomap.setToolTip(
-            "Write octomap.bt (5 cm 3D occupancy map) into the session folder.\n"
-            "Same as running obstacle-builder-octomap on the session afterwards."
-        )
-        layout.addWidget(self._chk_octomap)
-
-        self._btn_export = QPushButton("Export scene")
-        self._btn_export.setFixedHeight(36)
-        font = self._btn_export.font()
-        font.setBold(True)
-        self._btn_export.setFont(font)
-        self._btn_export.clicked.connect(self._on_export)
-        layout.addWidget(self._btn_export)
-
-        self._export_status = QLabel("")
-        self._export_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._export_status.setWordWrap(True)
-        layout.addWidget(self._export_status)
-
-        return group
-
     def _build_menu(self):
         menubar = self.menuBar()
 
@@ -474,10 +492,10 @@ class MainWindow(QMainWindow):
         self._act_reconstruct.triggered.connect(self._on_reconstruct)
         file_menu.addAction(self._act_reconstruct)
 
-        act_export = QAction("Export scene…", self)
-        act_export.setShortcut("Ctrl+S")
-        act_export.triggered.connect(self._on_export)
-        file_menu.addAction(act_export)
+        self._act_export = QAction("Export scene…", self)
+        self._act_export.setShortcut("Ctrl+S")
+        self._act_export.triggered.connect(self._on_export)
+        file_menu.addAction(self._act_export)
 
         act_quit = QAction("Quit", self)
         act_quit.setShortcut("Ctrl+Q")
@@ -526,13 +544,22 @@ class MainWindow(QMainWindow):
         self._ip_input.setEnabled(not live)
         # A saved session has no markers: nothing to recompute or re-export
         self._btn_export.setEnabled(has_hulls and not viewing and not recon)
+        self._act_export.setEnabled(self._btn_export.isEnabled())
         self._convention_group.setEnabled(not viewing and not recon)
         self._boundary_group.setEnabled(not viewing and not recon)
         # Reconstruct needs live poses (Motive, or the mock scene for testing)
         self._act_reconstruct.setEnabled((live or mock) and not worker_busy)
         self._obstacles_group.setVisible(not recon)
-        self._export_group.setVisible(not recon)
+        self._btn_export.setVisible(not recon)
         self._recon_group.setVisible(recon)
+        # Shape needs markers: a live or mock scene, not a saved session
+        self._shape_section.setVisible(not recon)
+        # (also when its frame could not be built, to switch it back to solid)
+        sel = self._selected_obstacle
+        editable = sel in self._hulls or sel in self._frames or sel in self._skipped_bodies
+        self._shape_panel.setEnabled(editable and not viewing and not recon)
+        if not editable:
+            self._shape_panel.show_spec(None)
 
         # Status dot colour: live green, mock amber, saved session blue
         colour = "#27ae60" if live else "#f39c12" if mock else "#2e86de" if viewing else "#c0392b"
@@ -576,6 +603,7 @@ class MainWindow(QMainWindow):
         self._world_frame    = None
         self._hulls          = {}
         self._skipped_bodies = []
+        self._selected_obstacle = None
         self._boundary       = None
         self._session        = None
         self._obstacle_table.clear()
@@ -872,7 +900,7 @@ class MainWindow(QMainWindow):
             b for b in self._world_frame.rigid_bodies if b is not boundary_body
         ]
 
-        self._hulls = build_all_hulls(obstacle_bodies)
+        self._hulls = build_all_hulls(obstacle_bodies, self._frames)
         # Bodies that could not become obstacles (untracked, too few markers…)
         self._skipped_bodies = [b.name for b in obstacle_bodies if b.name not in self._hulls]
 
@@ -896,6 +924,7 @@ class MainWindow(QMainWindow):
         self._obstacle_table.update_from_hulls(
             self._hulls,
             self._world_frame.rigid_bodies,
+            unbuilt = self._skipped_bodies,
         )
         self._viewport.update_scene(
             self._hulls,
@@ -904,6 +933,9 @@ class MainWindow(QMainWindow):
             bodies        = self._world_frame.rigid_bodies if self._world_frame else None,
             cameras       = self._world_frame.cameras if self._world_frame else None,
         )
+        if self._selected_obstacle is not None:              # keep the selection
+            self._obstacle_table.select_by_name(self._selected_obstacle)
+        self._update_ui_state()
 
         self.geometry_updated.emit()
 
@@ -938,7 +970,28 @@ class MainWindow(QMainWindow):
     @pyqtSlot(str)
     def _on_obstacle_selected(self, name: str):
         """Highlight the selected obstacle in the viewport."""
+        self._selected_obstacle = name
         self._viewport.set_selected(name)
+        hull = self._hulls.get(name)
+        self._shape_panel.show_spec(hull.frame if hull else None)
+        self._update_ui_state()
+
+    def _on_shape_changed(self, spec):
+        """Shape panel: build the selected obstacle as a solid or a frame."""
+        sel = self._selected_obstacle
+        if sel in self._hulls or sel in self._frames or sel in self._skipped_bodies:
+            self._set_shape(sel, spec)
+
+    def _set_shape(self, name: str, spec: FrameSpec | None):
+        """Build `name` as a frame (spec) or a solid (None), and redraw."""
+        if spec is None:
+            self._frames.pop(name, None)
+        else:
+            self._frames[name] = spec
+        self._rebuild_geometry()
+        if name not in self._hulls:
+            self._set_status(f"'{name}' could not be built as a frame — see the log "
+                             "(a frame needs 3+ markers, not all on a line).")
 
     @pyqtSlot(str, str)
     def _on_obstacle_renamed(self, old_name: str, new_name: str):
@@ -952,6 +1005,10 @@ class MainWindow(QMainWindow):
         hull = self._hulls.pop(old_name)
         hull.name = new_name
         self._hulls[new_name] = hull
+        if old_name in self._frames:
+            self._frames[new_name] = self._frames.pop(old_name)
+        if self._selected_obstacle == old_name:
+            self._selected_obstacle = new_name
 
         # Also update the rigid body name so scene.json is consistent
         for body in self._current_bodies():
@@ -1003,22 +1060,49 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot()
     def _on_export(self):
+        """File → Export scene… / Export…: ask where and how, then export."""
         if not self._hulls:
             QMessageBox.warning(self, "Nothing to export",
                                 "Connect and capture a frame first.")
             return
+        dialog = ExportDialog(self._export_defaults(), self)
+        if dialog.exec() != ExportDialog.DialogCode.Accepted:
+            return
+        opts = dialog.options()
+        session_dir = self.export_to(opts, replace=opts.replaces())   # the dialog asked
+        if session_dir is None:
+            return
+        box = QMessageBox(QMessageBox.Icon.Information, "Export complete",
+                          f"Session exported to:\n{session_dir}", parent=self)
+        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(session_dir)))
 
-        # Ask user where to save
-        output_dir = QFileDialog.getExistingDirectory(
-            self,
-            "Choose export directory",
-            str(Path.home()),
+    def _export_defaults(self) -> ExportOptions:
+        """The export options remembered from last time (notes start empty)."""
+        st = self._settings
+        return ExportOptions(
+            folder   = Path(st.value("export/folder", str(Path.home()))),
+            name     = st.value("export/name", "session"),
+            add_time = st.value("export/add_time", True, type=bool),
+            gazebo   = st.value("export/gazebo", False, type=bool),
+            octomap  = st.value("export/octomap", False, type=bool),
         )
-        if not output_dir:
-            return   # user cancelled
 
-        output_path = Path(output_dir)
-
+    def export_to(self, opts: ExportOptions, replace: bool = False) -> Path | None:
+        """
+        Export the current scene as `opts` says; returns the session folder.
+        An existing session of that name is replaced only with replace=True
+        (its folder is moved to the Trash).
+        """
+        problem = opts.problem()
+        if not problem and opts.replaces() and not replace:
+            problem = f"A session named “{opts.session_name()}” already exists."
+        if problem:
+            QMessageBox.warning(self, "Cannot export", problem)
+            return None
         try:
             session = build_session(
                 hulls           = self._hulls,
@@ -1030,24 +1114,37 @@ class MainWindow(QMainWindow):
                     if self._chk_walls.isChecked() else None
                 ),
                 wall_extrude_in = self._radio_inward.isChecked(),
-                notes           = self._notes_input.text().strip(),
+                notes           = opts.notes,
             )
-            session_dir = export_session(session, output_path)
-            if self._chk_gazebo.isChecked():
-                gazebo.write_world(session_dir)
-            if self._chk_octomap.isChecked():
-                octomap_adapter.write_octomap(session_dir)
-
-            self._export_status.setText(f"Saved to:\n{session_dir.name}")
-            self._set_status(f"Exported → {session_dir}")
-            QMessageBox.information(
-                self,
-                "Export complete",
-                f"Session exported to:\n{session_dir}",
+            session_dir = export_session(
+                session, opts.folder, name=opts.session_name(),
+                replace=replace, discard=_move_to_trash,
             )
         except Exception as e:
             logger.exception("Export failed")
             QMessageBox.critical(self, "Export failed", str(e))
+            return None
+
+        extras = [(opts.gazebo, "Gazebo world", gazebo.write_world),
+                  (opts.octomap, "OctoMap", octomap_adapter.write_octomap)]
+        for wanted, label, write in extras:
+            if not wanted:
+                continue
+            try:
+                write(session_dir)
+            except Exception as e:
+                logger.exception(f"{label} failed")
+                QMessageBox.warning(self, f"{label} not written",
+                                    f"The session was saved, but the {label} was not:\n{e}")
+
+        st = self._settings
+        st.setValue("export/folder", str(opts.folder))
+        st.setValue("export/name", opts.name)
+        st.setValue("export/add_time", opts.add_time)
+        st.setValue("export/gazebo", opts.gazebo)
+        st.setValue("export/octomap", opts.octomap)
+        self._set_status(f"Exported → {session_dir}")
+        return session_dir
 
     # ------------------------------------------------------------------
     # Menu actions
@@ -1086,6 +1183,14 @@ class MainWindow(QMainWindow):
         if self._client:
             self._client.disconnect()
         event.accept()
+
+
+def _move_to_trash(path: Path) -> None:
+    """Move a replaced session folder to the system Trash (recoverable)."""
+    ok, _ = QFile.moveToTrash(str(path))
+    if not ok:
+        raise OSError(f"Could not move the old session to the Trash: {path}\n"
+                      "Nothing was changed. Choose another name, or remove it yourself.")
 
 
 # ---------------------------------------------------------------------------
