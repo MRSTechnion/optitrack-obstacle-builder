@@ -60,7 +60,7 @@ marker's height around obstacles.
 
 A convex hull always fills the space between the markers, so a gate built
 as a solid would have no opening. Build it as a **frame** instead (in the
-tool: select it, then **Shape → Frame**), and place the markers differently:
+tool: select it, then **Properties → Frame**), and place the markers differently:
 
 - **One marker at each corner of the opening, on its inner edge** (the side
   facing the hole), e.g. a gate with a chamfered top: the two feet, the two

@@ -27,7 +27,7 @@ import numpy as np
 from scipy.spatial import ConvexHull, QhullError
 from stl import mesh as stl_mesh  # numpy-stl
 
-from ..natnet.types import CameraInfo, RigidBody
+from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
 from .transform import markers_to_local_frame
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,75 @@ class FrameSpec:
 
 
 @dataclass
+class WallSpec:
+    """
+    A virtual wall drawn in the tool: a box standing on the floor between
+    two points, to keep planners out of an area without blocking it for
+    real. World frame (Z-up), metres.
+
+    start, end : (x, y) of the wall's centre line ends
+    thickness  : across the wall
+    height     : from its base up
+    base       : height of its bottom above the floor
+    """
+    start:     tuple[float, float]
+    end:       tuple[float, float]
+    thickness: float = 0.10
+    height:    float = 2.0
+    base:      float = 0.0
+
+    @property
+    def length(self) -> float:
+        return float(np.hypot(self.end[0] - self.start[0], self.end[1] - self.start[1]))
+
+    def pose(self) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        """(position, quaternion [x, y, z, w]): the box's centre, turned about Z."""
+        (x0, y0), (x1, y1) = self.start, self.end
+        yaw = np.arctan2(y1 - y0, x1 - x0)
+        centre = ((x0 + x1) / 2, (y0 + y1) / 2, self.base + self.height / 2)
+        return centre, (0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2)))
+
+    def to_dict(self) -> dict:
+        return {"type": "wall", "start": [round(v, 6) for v in self.start],
+                "end": [round(v, 6) for v in self.end], "thickness": round(self.thickness, 6),
+                "height": round(self.height, 6), "base": round(self.base, 6)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> WallSpec:
+        return cls(start=tuple(d["start"]), end=tuple(d["end"]),
+                   thickness=d.get("thickness", 0.10), height=d.get("height", 2.0),
+                   base=d.get("base", 0.0))
+
+
+# Walls shorter than this are not built (e.g. two clicks on the same spot)
+MIN_WALL_LENGTH_M = 0.01
+
+
+def build_wall(name: str, spec: WallSpec) -> tuple[HullResult, RigidBody] | None:
+    """
+    A virtual wall's box (body frame: centred, length along x) and the
+    stand-in rigid body that carries its pose. None if it is too short.
+    """
+    if spec.length < MIN_WALL_LENGTH_M or spec.thickness <= 0 or spec.height <= 0:
+        return None
+    hx, hy, hz = spec.length / 2, spec.thickness / 2, spec.height / 2
+    box = np.array([(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)])
+    vertices, faces = _extract_hull_mesh(box, ConvexHull(box))
+    hull = HullResult(
+        vertices        = vertices,
+        faces           = faces,
+        volume          = float(8 * hx * hy * hz),
+        centroid_offset = np.zeros(3),
+        name            = name,
+        wall            = spec,
+    )
+    (px, py, pz), (qx, qy, qz, qw) = spec.pose()
+    body = RigidBody(body_id=-1, name=name, position=Vector3(px, py, pz),
+                     orientation=Quaternion(qx, qy, qz, qw), markers=[])
+    return hull, body
+
+
+@dataclass
 class HullResult:
     """
     The reconstructed geometry for one rigid body.
@@ -97,6 +166,8 @@ class HullResult:
                convex (a frame: one per bar); None when the hull itself is.
                vertices/faces are then all the pieces together.
     frame    : the FrameSpec it was built with, or None (a solid hull)
+    wall     : the WallSpec of a drawn virtual wall, or None (from markers)
+    colour   : "#RRGGBB" chosen for it, or None (palette by order)
     """
     vertices:        np.ndarray
     faces:           np.ndarray
@@ -105,6 +176,13 @@ class HullResult:
     name:            str
     parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
     frame:           FrameSpec | None = None
+    wall:            WallSpec | None = None
+    colour:          str | None = None
+
+    @property
+    def virtual(self) -> bool:
+        """Drawn in the tool (a keep-out wall for planners), not a real object."""
+        return self.wall is not None
 
     @property
     def convex_parts(self) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -210,7 +288,7 @@ def build_hull(body: RigidBody) -> HullResult | None:
     except QhullError as e:
         reason = str(e).strip().splitlines()[0] if str(e).strip() else "degenerate"
         logger.warning(f"'{body.name}': no solid hull ({reason}). Markers may be "
-                       "coplanar or too close together — for a gate or hoop, use Shape → Frame.")
+                       "coplanar or too close together — for a gate or hoop, use Properties → Frame.")
         return None
 
     # Validate volume

@@ -72,7 +72,10 @@ class Placement:
 
 
 def targets_from_session(session: LoadedSession) -> dict[str, Target]:
-    """One Target per obstacle of a saved session."""
+    """
+    One Target per tracked obstacle of a saved session. Virtual walls (drawn
+    in the tool, not tracked) are left out: there is nothing to put back.
+    """
     return {
         body.name: Target(
             name        = body.name,
@@ -81,6 +84,7 @@ def targets_from_session(session: LoadedSession) -> dict[str, Target]:
             centre      = np.asarray(session.hulls[body.name].vertices, dtype=float).mean(axis=0),
         )
         for body in session.bodies
+        if not session.hulls[body.name].virtual
     }
 
 

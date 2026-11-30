@@ -33,7 +33,8 @@ orientations and meshes in a session use it. The
       "position": [1.2, 0.5, 0.0],
       "quaternion": [0.0, 0.0, 0.0, 1.0],
       "type": "obstacle",
-      "marker_count": 8
+      "marker_count": 8,
+      "color": "#378ADD"
     }
   ],
   "boundary": {
@@ -86,6 +87,26 @@ A model built as a frame (a gate or hoop; version 1.1) has two more keys:
 
 Models without `shape` are solid convex hulls. Readers of version 1.0
 files need no change.
+
+## Colours and virtual walls (`color`, `"type": "virtual"`)
+
+Every model has a `color` (`"#RRGGBB"`), chosen in the tool or given by the
+palette. Use it to draw the obstacle; readers that do not care can ignore it.
+
+A model with `"type": "virtual"` is a wall drawn in the tool, not a real
+object: a keep-out area for planners. Treat it as solid when planning
+(collision checks, occupancy maps, MoveIt), but not in physics simulators
+(the obstacle-builder Gazebo and MuJoCo exports show it see-through, with
+no collision). It has no markers (`marker_count` 0) and its `shape` says how
+it was drawn, in the world frame:
+
+```json
+"shape": {"type": "wall", "start": [1.0, 0.0], "end": [1.0, 2.0],
+          "thickness": 0.1, "height": 3.1, "base": 0.0}
+```
+
+`start` and `end` are the (x, y) ends of its centre line; the box stands from
+`base` up to `base + height`. Its STL and pose are written like any model.
 
 ## The `boundary` object
 

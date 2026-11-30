@@ -436,3 +436,92 @@ def test_flat_gate_is_listed_and_can_become_a_frame(win):
     win._shape_panel._frame.setChecked(True)
     assert win._hulls["flat_gate"].frame is not None
     assert win._obstacle_table.item(win._obstacle_table._name_to_row["flat_gate"], 0).text() == "□"
+
+
+# ---------------------------------------------------------------------------
+# Virtual walls and colours
+# ---------------------------------------------------------------------------
+
+def _draw_wall(win, start, end):
+    """Click start and end on the floor, as a user does (at the floor points' pixels)."""
+    from obstacle_builder.gui import viewport as vp
+    real = vp.floor_point
+    clicks = iter([start, end])
+    vp.floor_point = lambda *a, **k: next(clicks)
+    try:
+        win._btn_wall.setChecked(True)
+        assert win._viewport.picking
+        from PyQt6.QtCore import QPoint
+        win._viewport._pick_click(QPoint(10, 10), straight=False)
+        win._viewport._pick_click(QPoint(20, 20), straight=False)
+    finally:
+        vp.floor_point = real
+
+
+def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
+    from obstacle_builder.colours import VIRTUAL_WALL_COLOUR
+    from obstacle_builder.geometry.hull import WallSpec
+    win._act_mock.trigger()
+    assert win._btn_wall.isEnabled()
+    _draw_wall(win, (0.5, -1.0), (0.5, 1.0))
+    assert not win._btn_wall.isChecked() and not win._viewport.picking
+    assert "wall_1" in win._walls and win._hulls["wall_1"].virtual
+    assert win._selected_obstacle == "wall_1"
+    assert win._props_stack.currentWidget() is win._wall_panel
+    assert win._hulls["wall_1"].colour == VIRTUAL_WALL_COLOUR
+    row = win._obstacle_table._name_to_row["wall_1"]
+    assert win._obstacle_table.item(row, 0).text() == "▦"
+    assert win._obstacle_table.item(row, 2).text() == "—"
+    assert win._viewport._poses["wall_1"][0] == pytest.approx((0.5, 0.0, 1.55))   # room 3.1 m
+
+    win._wall_panel._height.setValue(1.0)                          # fine-tune
+    assert win._walls["wall_1"].height == pytest.approx(1.0)
+    win._colour_button.picker._pick("#00ff00")
+    assert win._hulls["wall_1"].colour == "#00FF00"
+
+    win._viewport.update_poses([])                                 # a live tick: walls stay
+    assert "wall_1" in win._viewport._poses
+
+    win._obstacle_table.select_by_name("ramp_a")                   # obstacle colours too
+    assert win._props_stack.currentWidget() is win._shape_panel
+    win._colour_button.picker._pick("#123456")
+    assert win._hulls["ramp_a"].colour == "#123456"
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    d = win.export_to(ExportOptions(tmp_path, name="w", add_time=False))
+    import json
+    models = {m["name"]: m for m in json.loads((d / "scene.json").read_text())["models"]}
+    assert models["wall_1"]["type"] == "virtual" and models["wall_1"]["color"] == "#00FF00"
+    assert models["ramp_a"]["color"] == "#123456" and models["ramp_a"]["type"] == "obstacle"
+
+    win._obstacle_table.select_by_name("wall_1")
+    win._wall_panel.delete_requested.emit()
+    assert "wall_1" not in win._walls and "wall_1" not in win._hulls
+
+    win.open_session(d)                                            # saved: shown, read-only
+    assert win._hulls["wall_1"].wall == WallSpec((0.5, -1.0), (0.5, 1.0), 0.1, 1.0, 0.0)
+    assert not win._btn_wall.isEnabled()
+
+
+def test_wall_drawing_cancel_and_too_short(win):
+    win._act_mock.trigger()
+    win._btn_wall.setChecked(True)
+    win._viewport.cancel_floor_pick()                              # Esc
+    assert not win._btn_wall.isChecked()
+    _draw_wall(win, (1.0, 1.0), (1.0, 1.0))                        # same point twice
+    assert win._walls == {}
+
+
+def test_properties_hint_and_colour_popup(win):
+    win._act_mock.trigger()
+    assert not win._props_hint.isHidden() and win._properties.isHidden()   # nothing selected
+    win._obstacle_table.select_by_name("ramp_a")
+    assert win._props_hint.isHidden() and not win._properties.isHidden()
+    button = win._colour_button
+    assert button.colour() == win._hulls["ramp_a"].colour
+    button.open_popup()
+    assert button._popup.isVisible()
+    button.picker._pick("#8E44AD")                                 # a swatch
+    assert not button._popup.isVisible()                           # picking closes it
+    assert win._hulls["ramp_a"].colour == "#8E44AD" and "#8E44AD" in button.text()
+    assert win._obstacle_table.colour_for("ramp_a") == "#8E44AD"   # the row's colour

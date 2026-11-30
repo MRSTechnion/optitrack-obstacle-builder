@@ -96,7 +96,7 @@ The rigid body names in Motive become the obstacle names and STL file names
 
 An obstacle is normally **solid**: the space its markers enclose. For a gate,
 hoop, arch or window, whose opening must stay free, select it in the
-Obstacles table and choose **Frame** in the **Shape** panel under it. The
+Obstacles table and choose **Frame** under **Properties**. The
 obstacle becomes a bar between each pair of neighbouring markers around its
 outline, and the opening is empty space. Frames show a □ in the table.
 
@@ -114,6 +114,30 @@ trapezoid, not an L). Changes apply at once and show in the 3D view. The shape i
 session and used by every export (each bar is a separate convex part, so
 MuJoCo, Gazebo and the collision layer keep the opening free). See
 `docs/marker_placement_guide.md`.
+
+## Virtual walls (keep-out areas for planners)
+
+To make a path planner avoid an area without blocking it for real, draw a
+**virtual wall**: press **+ Wall** under the Obstacles table, then click the
+wall's start and end on the floor in the 3D view. Hold **Shift** to keep it
+straight along x or y; **Esc** cancels; dragging still pans the view. The
+wall is a box standing on the floor, as high as the room (or 2 m), 10 cm
+thick. Select it to fine-tune its ends, thickness, height and base under
+**Properties**, or to delete it. Walls show a ▦ in the table.
+
+Virtual walls are saved in the session as `"type": "virtual"` and used by
+everything that plans: the collision checks, the OctoMap, and the ROS 2
+markers and MoveIt planning scene. Gazebo and MuJoCo show them see-through
+but **never collide** with them, since nothing is there in reality.
+Reconstruction draws them but does not check them (Motive cannot see them).
+
+## Colours
+
+Select an obstacle (or a wall) and pick its colour under **Properties**: a
+swatch, a hex code (e.g. `#1D9E75`), or **Custom…**. Colours are saved in
+the session (`"color"`) and used by the 3D view, Gazebo, MuJoCo and RViz.
+Obstacles without a chosen colour get the palette in order; virtual walls
+are yellow. The room boundary keeps its own blue.
 
 ## Room boundary
 

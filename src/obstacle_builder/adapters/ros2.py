@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..colours import to_rgb
 from ..natnet.types import Frame
 from ..scene.scene_writer import LoadedSession, load_session
 from .gazebo import _PALETTE
@@ -82,7 +83,9 @@ def scene_content(session: LoadedSession | Path | str, *, walls: bool = True,
             faces       = np.asarray(s.hulls[body.name].faces, dtype=int),
             position    = body.position.as_tuple(),
             orientation = body.orientation.as_tuple(),
-            color       = (*_PALETTE[i % len(_PALETTE)], 0.9),
+            color       = (*(to_rgb(s.hulls[body.name].colour) if s.hulls[body.name].colour
+                             else _PALETTE[i % len(_PALETTE)]),
+                           0.35 if s.hulls[body.name].virtual else 0.9),
         )
         for i, body in enumerate(s.bodies)
     ]

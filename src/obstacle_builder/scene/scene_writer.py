@@ -32,10 +32,12 @@ from pathlib import Path
 import numpy as np
 from stl import mesh as stl_mesh  # numpy-stl
 
+from ..colours import normalise
 from ..geometry.hull import (
     BoundaryResult,
     FrameSpec,
     HullResult,
+    WallSpec,
     _triangulate_polygon,
     export_boundary_stl,
     export_hull_stl,
@@ -46,7 +48,8 @@ from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
 logger = logging.getLogger(__name__)
 
 # scene.json schema version — bump when the format changes
-# 1.1: optional "shape" and "parts" per model (frame obstacles)
+# 1.1: optional "shape" and "parts" per model (frame obstacles), and
+#      "type": "virtual" models (walls drawn in the tool)
 _SCHEMA_VERSION = "1.1"
 
 
@@ -157,7 +160,7 @@ def _write_session(session: Session, session_dir: Path) -> None:
             "stl":          f"models/{stl_path.name}",
             "position":     _fmt_vec(position),
             "quaternion":   _fmt_quat(quaternion),
-            "type":         "obstacle",
+            "type":         "virtual" if hull.virtual else "obstacle",
             "marker_count": marker_count,
             "hull_volume_m3":    round(hull.volume, 6),
             "dimensions_m": _fmt_vec(hull.dimensions),
@@ -165,6 +168,10 @@ def _write_session(session: Session, session_dir: Path) -> None:
         if hull.frame is not None:
             record["shape"] = {k: (round(v, 6) if isinstance(v, float) else v)
                                for k, v in hull.frame.to_dict().items()}
+        if hull.wall is not None:
+            record["shape"] = hull.wall.to_dict()
+        if hull.colour:
+            record["color"] = hull.colour
         if hull.parts:
             # Not convex: its convex pieces too (a frame's bars), for tools
             # that need convex shapes (MuJoCo, FCL)
@@ -432,6 +439,8 @@ def load_session(path: Path) -> LoadedSession:
             name            = name,
             parts           = [_read_stl(session_dir / p) for p in model.get("parts", [])] or None,
             frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
+            wall            = WallSpec.from_dict(shape) if shape.get("type") == "wall" else None,
+            colour          = normalise(model.get("color", "")),
         )
         bodies.append(RigidBody(
             body_id        = len(bodies),

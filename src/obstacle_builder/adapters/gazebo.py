@@ -47,6 +47,7 @@ from pathlib import Path
 
 from scipy.spatial.transform import Rotation
 
+from ..colours import PALETTE, default_colour, normalise, to_rgb
 from ..scene.scene_writer import load_scene
 
 logger = logging.getLogger(__name__)
@@ -54,16 +55,8 @@ logger = logging.getLogger(__name__)
 SDF_VERSION = "1.8"
 
 # Obstacle colours (RGB 0-1), cycled per model
-_PALETTE = [
-    (0.90, 0.49, 0.13),
-    (0.16, 0.50, 0.73),
-    (0.15, 0.68, 0.38),
-    (0.75, 0.22, 0.17),
-    (0.56, 0.27, 0.68),
-    (0.95, 0.77, 0.06),
-    (0.10, 0.74, 0.61),
-    (0.83, 0.33, 0.00),
-]
+_PALETTE = [to_rgb(hexstr) for _, hexstr in PALETTE]   # by order, when no "color"
+_VIRTUAL_ALPHA = 0.35   # virtual walls: see-through, no collision
 _BOUNDARY_RGBA = (0.30, 0.65, 1.00, 0.35)
 _WALL_RGBA     = (0.70, 0.70, 0.75, 1.00)
 _FLOOR_LIFT_M  = 0.001   # floor overlay just above the ground plane (no z-fighting)
@@ -159,10 +152,11 @@ def build_world_xml(
     for i, model in enumerate(scene["models"]):
         name = _unique(_sdf_name(model["name"]), used)
         xyz, rpy = _pose(model["position"], model["quaternion"])
-        rgb = _PALETTE[i % len(_PALETTE)]
+        rgb = model_rgb(model, i)
+        virtual = model.get("type") == "virtual"      # a keep-out wall: seen, not solid
         _add_static_mesh_model(
             world, name, xyz, rpy, uri(model["stl"]),
-            rgba=(*rgb, 1.0), collision=True,
+            rgba=(*rgb, _VIRTUAL_ALPHA if virtual else 1.0), collision=not virtual,
             collision_uris=[uri(p) for p in model.get("parts", [])],
         )
 
@@ -197,6 +191,12 @@ def _read_base_world(path: Path) -> ET.Element:
     if root.tag != "sdf" or len(root.findall("world")) != 1:
         raise ValueError(f"Base world must be an <sdf> file with one <world>: {path}")
     return root
+
+
+def model_rgb(model: dict, index: int) -> tuple[float, float, float]:
+    """A scene.json model's colour: its "color", else the palette by order."""
+    colour = normalise(model.get("color", "")) or default_colour(index)
+    return to_rgb(colour)
 
 
 def scene_path_hint(session_dir: Path) -> str:

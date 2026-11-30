@@ -12,22 +12,56 @@ Signals:
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtGui import QBrush, QColor, QPalette, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QStyle,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
 )
 
+from ..colours import default_colour
 from ..geometry.hull import HullResult
 from ..natnet.types import RigidBody
 
-# Obstacle colours — cycled through as bodies are added
-_COLOURS = [
-    "#378ADD", "#D85A30", "#1D9E75", "#8E44AD",
-    "#E67E22", "#2980B9", "#C0392B", "#16A085",
-]
+
+class _ColourHighlight(QStyledItemDelegate):
+    """
+    The selected row is tinted with its obstacle's own colour, with a line in
+    that colour above and below it and bold text — instead of the theme's
+    selection colour, which would hide the obstacle's colour.
+    """
+
+    def __init__(self, table: ObstacleTable):
+        super().__init__(table)
+        self._table = table
+
+    def paint(self, painter, option, index):
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        option.state &= ~(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_HasFocus)
+        if selected:
+            option.font.setBold(True)
+        super().paint(painter, option, index)
+        if not selected:
+            return
+        colour = QColor(self._table.colour_for(self._table._row_to_name.get(index.row(), "")))
+        r = option.rect
+        if index.column() != 0:                       # the colour cell stays as it is
+            tint = QColor(colour)
+            tint.setAlpha(70)
+            painter.fillRect(r, tint)
+        painter.save()
+        painter.setPen(QPen(colour.lighter(130), 2))
+        painter.drawLine(r.left(), r.top() + 1, r.right(), r.top() + 1)
+        painter.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+        painter.restore()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if self._table.selectionModel().isSelected(index):
+            option.font.setBold(True)
 
 
 class ObstacleTable(QTableWidget):
@@ -56,6 +90,15 @@ class ObstacleTable(QTableWidget):
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self.verticalHeader().setVisible(False)
         self.setAlternatingRowColors(True)
+        self.setItemDelegate(_ColourHighlight(self))
+        # No theme selection colour (it would cover the obstacle's): the
+        # delegate draws the selection in the obstacle's own colour
+        pal = self.palette()
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            pal.setColor(group, QPalette.ColorRole.Highlight, QColor(0, 0, 0, 0))
+            pal.setColor(group, QPalette.ColorRole.HighlightedText,
+                         pal.color(group, QPalette.ColorRole.Text))
+        self.setPalette(pal)
 
         # Internal state
         self._name_to_row:  dict[str, int]   = {}
@@ -93,9 +136,11 @@ class ObstacleTable(QTableWidget):
         body_map = {b.name: b for b in bodies}
 
         for i, (name, hull) in enumerate(hulls.items()):
-            colour = _COLOURS[i % len(_COLOURS)]
+            colour = hull.colour or default_colour(i)
             body   = body_map.get(name)
-            if marker_counts and name in marker_counts:
+            if hull.virtual:
+                markers = "—"                              # drawn, not tracked
+            elif marker_counts and name in marker_counts:
                 markers = marker_counts[name]
             else:
                 markers = body.marker_count if body else len(hull.vertices)
@@ -103,12 +148,14 @@ class ObstacleTable(QTableWidget):
 
             self.insertRow(i)
             self._add_row(i, name, markers, volume_cm3, colour)
-            if hull.frame is not None:                     # a frame: hollow square
+            glyph = ("□", "Frame") if hull.frame is not None else \
+                    ("▦", "Virtual wall (drawn, for planners)") if hull.virtual else None
+            if glyph:
                 dot = self.item(i, 0)
-                dot.setText("□")
+                dot.setText(glyph[0])
                 dot.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 dot.setForeground(QBrush(QColor("white")))
-                dot.setToolTip("Frame")
+                dot.setToolTip(glyph[1])
 
         body_map = {b.name: b for b in bodies}
         for name in unbuilt:
@@ -117,7 +164,7 @@ class ObstacleTable(QTableWidget):
             body = body_map.get(name)
             self._add_row(row, name, body.marker_count if body else 0, "—", "#555555")
             tip = ("Not built: tracking lost, too few markers, or markers in one plane.\n"
-                   "A gate or hoop: choose Shape → Frame.")
+                   "A gate or hoop: choose Properties → Frame.")
             for col in range(self.columnCount()):
                 item = self.item(row, col)
                 item.setToolTip(tip)
@@ -153,7 +200,7 @@ class ObstacleTable(QTableWidget):
         self,
         row:        int,
         name:       str,
-        markers:    int,
+        markers:    int | str,
         volume_cm3: float | str,
         colour:     str,
     ):
