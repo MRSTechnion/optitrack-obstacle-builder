@@ -4,14 +4,17 @@ Obstacle table widget — shows rigid bodies with inline rename support.
 Each row:
     ● colour dot  |  name (editable)  |  marker count  |  volume
 
+Several rows can be selected (Ctrl / Shift + click).
+
 Signals:
-    selection_changed(name: str)        — user clicked a row
+    selection_changed(names: list)      — the selected rows changed
     name_changed(old_name, new_name)    — user committed a rename
+    delete_pressed()                    — the Delete key, on the selection
 """
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QItemSelection, QItemSelectionModel, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPalette, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -66,8 +69,9 @@ class _ColourHighlight(QStyledItemDelegate):
 
 class ObstacleTable(QTableWidget):
 
-    selection_changed = pyqtSignal(str)        # body name
+    selection_changed = pyqtSignal(list)       # names, in table order
     name_changed      = pyqtSignal(str, str)   # old, new
+    delete_pressed    = pyqtSignal()
 
     _COLUMNS = ("", "Name", "Markers", "Vol (cm³)")
 
@@ -86,7 +90,7 @@ class ObstacleTable(QTableWidget):
         self.setColumnWidth(3, 70)
 
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self.verticalHeader().setVisible(False)
         self.setAlternatingRowColors(True)
@@ -187,10 +191,30 @@ class ObstacleTable(QTableWidget):
         return self._row_colours.get(row, "#888888")
 
     def select_by_name(self, name: str):
-        """Select the row with the given obstacle name."""
-        row = self._name_to_row.get(name)
-        if row is not None:
-            self.selectRow(row)
+        """Select the row with the given obstacle name (only it)."""
+        self.select_names([name])
+
+    def select_names(self, names):
+        """Select the rows of these obstacles (only them)."""
+        rows = [self._name_to_row[n] for n in names if n in self._name_to_row]
+        model, sel = self.model(), self.selectionModel()
+        selection = QItemSelection()
+        for row in rows:
+            selection.select(model.index(row, 0), model.index(row, self.columnCount() - 1))
+        sel.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if rows:
+            sel.setCurrentIndex(model.index(rows[0], 1), QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def selected_names(self) -> list[str]:
+        rows = sorted(i.row() for i in self.selectionModel().selectedRows())
+        return [self._row_to_name[r] for r in rows if r in self._row_to_name]
+
+    def keyPressEvent(self, event):
+        if (event.key() == Qt.Key.Key_Delete
+                and self.state() != QAbstractItemView.State.EditingState):
+            self.delete_pressed.emit()
+            return
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -240,12 +264,7 @@ class ObstacleTable(QTableWidget):
     # ------------------------------------------------------------------
 
     def _on_selection_changed(self):
-        rows = self.selectionModel().selectedRows()
-        if rows:
-            row  = rows[0].row()
-            name = self._row_to_name.get(row, "")
-            if name:
-                self.selection_changed.emit(name)
+        self.selection_changed.emit(self.selected_names())
 
     def _on_item_changed(self, item: QTableWidgetItem):
         """Called when any cell is edited. We only care about column 1 (name)."""

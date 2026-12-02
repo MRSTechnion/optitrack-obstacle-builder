@@ -442,18 +442,23 @@ def test_flat_gate_is_listed_and_can_become_a_frame(win):
 # Virtual walls and colours
 # ---------------------------------------------------------------------------
 
-def _draw_wall(win, start, end):
-    """Click start and end on the floor, as a user does (at the floor points' pixels)."""
+def _draw_wall(win, *points, close=False):
+    """Click the points on the floor, as a user does, then Enter (or click the first: close)."""
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtGui import QKeyEvent
+
     from obstacle_builder.gui import viewport as vp
     real = vp.floor_point
-    clicks = iter([start, end])
+    clicks = iter([*points, points[0]] if close else points)
     vp.floor_point = lambda *a, **k: next(clicks)
     try:
         win._btn_wall.setChecked(True)
         assert win._viewport.picking
-        from PyQt6.QtCore import QPoint
-        win._viewport._pick_click(QPoint(10, 10), straight=False)
-        win._viewport._pick_click(QPoint(20, 20), straight=False)
+        for _ in range(len(points) + close):
+            win._viewport._pick_click(QPoint(10, 10), straight=False)
+        if win._viewport.picking:
+            win._viewport.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return,
+                                                  Qt.KeyboardModifier.NoModifier))
     finally:
         vp.floor_point = real
 
@@ -474,7 +479,7 @@ def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
     assert win._obstacle_table.item(row, 2).text() == "—"
     assert win._viewport._poses["wall_1"][0] == pytest.approx((0.5, 0.0, 1.55))   # to the 3.1 m ceiling
 
-    win._wall_panel._to_ceiling.setChecked(False)                  # fine-tune
+    win._wall_panel._to_ceiling.click()                            # fine-tune: off
     win._wall_panel._height.setValue(1.0)
     assert win._walls["wall_1"].height == pytest.approx(1.0)
     win._colour_button.picker._pick("#00ff00")
@@ -500,7 +505,7 @@ def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
     assert "wall_1" not in win._walls and "wall_1" not in win._hulls
 
     win.open_session(d)                                            # saved: shown, read-only
-    assert win._hulls["wall_1"].wall == WallSpec((0.5, -1.0), (0.5, 1.0), 0.1, 1.0, 0.0, False)
+    assert win._hulls["wall_1"].wall == WallSpec(((0.5, -1.0), (0.5, 1.0)), 0.1, 1.0, 0.0, False)
     assert not win._btn_wall.isEnabled()
 
 
@@ -651,3 +656,111 @@ def test_ceiling_from_cameras_not_on_a_whole_cm(win, monkeypatch):
     calls.clear()
     win._boundary_source.setCurrentIndex(1)                        # another rebuild
     assert len(calls) <= 2
+
+
+# ---------------------------------------------------------------------------
+# Segmented walls, selecting several, clearing
+# ---------------------------------------------------------------------------
+
+def _key(win, key):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+    win._viewport.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, key,
+                                          Qt.KeyboardModifier.NoModifier))
+
+
+def test_draw_a_segmented_wall_undo_double_click_and_close(win):
+    from PyQt6.QtCore import QPoint, Qt
+
+    from obstacle_builder.gui import viewport as vp
+    win._act_mock.trigger()
+    real = vp.floor_point
+    clicks = iter([(0, 0), (1, 0), (5, 5), (1, 1)])
+    vp.floor_point = lambda *a, **k: next(clicks)
+    try:
+        win._btn_wall.setChecked(True)
+        for _ in range(3):
+            win._viewport._pick_click(QPoint(1, 1), straight=False)
+        _key(win, Qt.Key.Key_Backspace)                            # (5, 5) was a mistake
+        win._viewport._pick_click(QPoint(1, 1), straight=False)
+        assert win._viewport._pick_path == [(0, 0), (1, 0), (1, 1)]
+        win._viewport.finish_floor_path()                          # a double-click
+    finally:
+        vp.floor_point = real
+    spec = win._walls["wall_1"]
+    assert spec.points == ((0, 0), (1, 0), (1, 1)) and not spec.closed
+    assert len(win._hulls["wall_1"].parts) == 3                    # 2 segments, 1 corner
+
+    _draw_wall(win, (2, 0), (3, 0), (3, 1), close=True)            # click the first point again
+    assert win._walls["wall_2"].closed and len(win._walls["wall_2"].segments()) == 3
+    _draw_wall(win, (4, 0))                                        # one point, Enter: nothing yet
+    assert win._viewport.picking and "wall_3" not in win._walls
+    _key(win, Qt.Key.Key_Escape)
+
+
+def test_edit_points_closed_and_split(win):
+    win._act_mock.trigger()
+    _draw_wall(win, (0, 0), (2, 0), (2, 2))
+    panel = win._wall_panel
+    assert not panel._points_box.isHidden() and len(panel._point_rows) == 3
+    panel._point_rows[2][1].setValue(3.0)                          # point 3: y
+    assert win._walls["wall_1"].points[2] == (2.0, 3.0)
+    panel._closed.setChecked(True)
+    assert win._walls["wall_1"].closed
+    panel._point_rows[1][2].click()                                # remove point 2
+    assert win._walls["wall_1"].points == ((0, 0), (2, 3))
+    assert not win._walls["wall_1"].closed and len(panel._point_rows) == 2
+    assert not panel._point_rows[0][2].isEnabled() and not panel._split.isEnabled()
+
+    _draw_wall(win, (0, -1), (1, -1), (1, -2))
+    win._colour_button.picker._pick("#8E44AD")
+    panel._split.click()
+    assert win._selection == ["wall_2", "wall_3"]
+    assert win._walls["wall_2"].points == ((0, -1), (1, -1))
+    assert win._walls["wall_3"].points == ((1, -1), (1, -2))
+    assert win._hulls["wall_3"].colour == "#8E44AD"
+    assert panel._points_box.isHidden() and panel._delete.text() == "Delete 2 walls"
+
+
+def test_select_several_walls_edit_colour_and_delete(win):
+    from PyQt6.QtCore import Qt
+    win._act_mock.trigger()
+    _draw_wall(win, (0, 0), (1, 0))
+    _draw_wall(win, (0, 1), (1, 1))
+    win._obstacle_table.select_names(["wall_2"])
+    win._wall_panel._thickness.setValue(30)                       # wall_2: 30 cm
+    win._wall_panel._to_ceiling.click()                            # wall_2: not to the ceiling
+    win._obstacle_table.select_names(["wall_1", "wall_2"])
+    panel = win._wall_panel
+    assert win._selection == ["wall_1", "wall_2"] and win._viewport._selected == {"wall_1", "wall_2"}
+    assert panel._thickness.text() == "—"                          # they differ
+    assert panel._to_ceiling.checkState() == Qt.CheckState.PartiallyChecked
+    panel._thickness.setValue(20)
+    assert [win._walls[n].thickness for n in ("wall_1", "wall_2")] == pytest.approx([0.2, 0.2])
+    assert panel._thickness.text().startswith("20")                # now the same
+    panel._to_ceiling.click()
+    assert all(win._walls[n].to_ceiling for n in ("wall_1", "wall_2"))
+
+    win._obstacle_table.select_names(["wall_1", "ramp_a"])         # different kinds: colour only
+    assert not win._properties.isHidden() and win._props_stack.isHidden()
+    win._colour_button.picker._pick("#00ff00")
+    assert win._hulls["wall_1"].colour == win._hulls["ramp_a"].colour == "#00FF00"
+    win._obstacle_table.delete_pressed.emit()                      # the Delete key
+    assert "wall_1" not in win._walls and "ramp_a" in win._hulls   # tracked ones stay
+    assert win._selection == ["ramp_a"]
+
+
+def test_clear_walls_asks_first(win, monkeypatch):
+    win._act_mock.trigger()
+    assert not win._btn_clear_walls.isEnabled()                    # nothing to clear
+    _draw_wall(win, (0, 0), (1, 0))
+    _draw_wall(win, (0, 1), (1, 1), (2, 2))
+    assert win._btn_clear_walls.isEnabled()
+    asked = []
+    monkeypatch.setattr(win, "_confirm", lambda title, text: asked.append(text) or False)
+    win._btn_clear_walls.click()
+    assert "all 2 walls" in asked[0] and len(win._walls) == 2      # cancelled
+    monkeypatch.setattr(win, "_confirm", lambda title, text: True)
+    win._btn_clear_walls.click()
+    assert win._walls == {} and not any(h.virtual for h in win._hulls.values())
+    assert "ramp_a" in win._hulls and not win._btn_clear_walls.isEnabled()

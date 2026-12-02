@@ -1,24 +1,31 @@
 """
-Panels for the drawn virtual boxes (geometry.virtual) — fine-tune the
-selected one, or delete it.
+Panels for the drawn virtual walls (geometry.virtual) — fine-tune the
+selected one(s), split one into straight walls, or delete them.
 
-    WallPanel : a wall's ends, thickness, height (or to the ceiling), base
-    SlabPanel : a slab's corners, height of its bottom, thickness
+    WallPanel : a wall's points (and Closed), thickness, height (or to the
+                ceiling), base. With several walls selected, only the sizes
+                show — a field is blank where they differ, and a value set
+                there applies to all of them.
+    SlabPanel : an old session's slab (slabs are now flat walls)
 
 Both show which gates cut a hole in it.
 
-Signals (both):
-    spec_changed(spec: WallSpec | SlabSpec)
+Signals (WallPanel):
+    points_changed(points: list, closed: bool)
+    field_changed(field: str, value)   — "thickness" | "height" | "base" | "to_ceiling"
+    split_requested()
     delete_requested()
+SlabPanel: spec_changed(spec), delete_requested()
 """
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -67,7 +74,7 @@ class _BoxPanel(QWidget):
         self.form.addRow(note)
         self._holes = QLabel()
         self._holes.setWordWrap(True)
-        self._what = what
+        self._this = f"this {what}"
         self._delete = QPushButton(f"Delete {what}")
         self._delete.clicked.connect(self.delete_requested)
 
@@ -79,7 +86,7 @@ class _BoxPanel(QWidget):
 
     def show_holes(self, gates: list[str]):
         self._holes.setText(f"Holes for: {', '.join(gates)}" if gates else
-                            f"No gate in this {self._what} (a gate in it cuts a hole).")
+                            f"No gate in {self._this} (a gate in it cuts a hole).")
         self._holes.setStyleSheet("" if gates else "color: gray;")
 
     def _set(self, values):
@@ -94,17 +101,40 @@ class _BoxPanel(QWidget):
 
 class WallPanel(_BoxPanel):
 
+    points_changed  = pyqtSignal(list, bool)
+    field_changed   = pyqtSignal(str, object)
+    split_requested = pyqtSignal()
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__("wall", parent)
-        self._x0, self._y0, row0 = _xy("Start")
-        self._x1, self._y1, row1 = _xy("End")
-        self.form.addRow("Start:", row0)
-        self.form.addRow("End:", row1)
+        # Points: one row each (x, y, remove), then Closed and Split
+        self._points_box = QWidget()
+        self._points_grid = QGridLayout(self._points_box)
+        self._points_grid.setContentsMargins(0, 0, 0, 0)
+        self._points_grid.setVerticalSpacing(2)
+        self._point_rows: list[tuple] = []
+        self._closed = QCheckBox("Closed")
+        self._closed.setToolTip("Join the last point back to the first (3+ points)")
+        self._closed.toggled.connect(self._points_edited)
+        self._split = QPushButton("Split")
+        self._split.setToolTip("Make each segment a wall of its own, e.g. to give it its own height")
+        self._split.clicked.connect(self.split_requested)
+        shape_row = QHBoxLayout()
+        shape_row.addWidget(self._closed)
+        shape_row.addStretch(1)
+        shape_row.addWidget(self._split)
+        self._points_label = QLabel("Points:")
+        self.form.addRow(self._points_label, self._points_box)
+        self._shape_row = QWidget()
+        self._shape_row.setLayout(shape_row)
+        shape_row.setContentsMargins(0, 0, 0, 0)
+        self.form.addRow(self._shape_row)
+
         self._thickness = _spin(0.5, 500, " cm", 1, 1.0, "Across the wall")
         self._height = _spin(0.01, 20, " m", 2, 0.1, "From its base up")
         self._to_ceiling = QCheckBox("To ceiling")
         self._to_ceiling.setToolTip("Reach up to the ceiling (Room boundary → Ceiling)")
-        self._to_ceiling.toggled.connect(self._changed)
+        self._to_ceiling.clicked.connect(self._ceiling_clicked)
         height = QHBoxLayout()
         height.addWidget(self._height, stretch=1)
         height.addWidget(self._to_ceiling)
@@ -112,32 +142,115 @@ class WallPanel(_BoxPanel):
         self.form.addRow("Thickness:", self._thickness)
         self.form.addRow("Height:", height)
         self.form.addRow("Base:", self._base)
-        self.spins = (self._x0, self._y0, self._x1, self._y1,
-                      self._thickness, self._height, self._base)
+        self._fields = {"thickness": (self._thickness, 100.0), "height": (self._height, 1.0),
+                        "base": (self._base, 1.0)}
+        for field, (spin, scale) in self._fields.items():
+            spin.valueChanged.connect(
+                lambda v, f=field, k=scale: self.field_changed.emit(f, v / k))
+        self.spins = ()
         self.finish()
 
+    # -- showing -----------------------------------------------------------
+
     def show_spec(self, spec: WallSpec, ceiling: float | None = None):
-        """Show a wall (no spec_changed)."""
-        self._set((*spec.start, *spec.end, spec.thickness * 100,
-                   spec.effective_height(ceiling), spec.base))
+        """Show one wall (no signals)."""
+        self.show_specs([spec], ceiling)
+
+    def show_specs(self, specs: list[WallSpec], ceiling: float | None = None):
+        """Show one wall, or the sizes of several (blank where they differ)."""
+        one = len(specs) == 1
+        for w in (self._points_label, self._points_box, self._shape_row):
+            w.setVisible(one)
+        if one:
+            self._show_points(specs[0])
+        for field, (spin, scale) in self._fields.items():
+            values = {round((s.effective_height(ceiling) if field == "height"
+                             else getattr(s, field)) * scale, 6) for s in specs}
+            _show_value(spin, values)
+        ceilings = {s.to_ceiling for s in specs}
         self._to_ceiling.blockSignals(True)
-        self._to_ceiling.setChecked(spec.to_ceiling)
+        self._to_ceiling.setTristate(len(ceilings) > 1)
+        self._to_ceiling.setCheckState(Qt.CheckState.PartiallyChecked if len(ceilings) > 1 else
+                                       Qt.CheckState.Checked if ceilings == {True} else
+                                       Qt.CheckState.Unchecked)
         self._to_ceiling.blockSignals(False)
-        self._height.setEnabled(not spec.to_ceiling)
+        self._height.setEnabled(ceilings != {True})
+        self._delete.setText("Delete wall" if one else f"Delete {len(specs)} walls")
+        self._this = "this wall" if one else "these walls"
 
-    def spec(self) -> WallSpec:
-        return WallSpec(
-            start      = (self._x0.value(), self._y0.value()),
-            end        = (self._x1.value(), self._y1.value()),
-            thickness  = self._thickness.value() / 100,
-            height     = self._height.value(),
-            base       = self._base.value(),
-            to_ceiling = self._to_ceiling.isChecked(),
-        )
+    def _show_points(self, spec: WallSpec):
+        if len(self._point_rows) != len(spec.points):
+            self._make_point_rows(len(spec.points))
+        for (x, y, remove), (px, py) in zip(self._point_rows, spec.points, strict=True):
+            for spin, v in ((x, px), (y, py)):
+                spin.blockSignals(True)
+                spin.setValue(v)
+                spin.blockSignals(False)
+            remove.setEnabled(len(spec.points) > 2)
+        self._closed.blockSignals(True)
+        self._closed.setChecked(spec.closed)
+        self._closed.blockSignals(False)
+        self._closed.setEnabled(len(spec.points) >= 3)
+        self._split.setEnabled(len(spec.segments()) >= 2)
 
-    def _changed(self, *_):
-        self._height.setEnabled(not self._to_ceiling.isChecked())
-        super()._changed()
+    def _make_point_rows(self, n: int):
+        while self._points_grid.count():
+            item = self._points_grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._point_rows = []
+        for k in range(n):
+            x = _spin(-100, 100, " m", 2, 0.05, f"Point {k + 1}: x (world)")
+            y = _spin(-100, 100, " m", 2, 0.05, f"Point {k + 1}: y (world)")
+            remove = QPushButton("✕")
+            remove.setFixedWidth(28)
+            remove.setToolTip(f"Remove point {k + 1}")
+            remove.clicked.connect(lambda _c=False, i=k: self._remove_point(i))
+            for spin in (x, y):
+                spin.valueChanged.connect(self._points_edited)
+            self._points_grid.addWidget(QLabel(f"{k + 1}"), k, 0)
+            self._points_grid.addWidget(QLabel("x"), k, 1)
+            self._points_grid.addWidget(x, k, 2)
+            self._points_grid.addWidget(QLabel("y"), k, 3)
+            self._points_grid.addWidget(y, k, 4)
+            self._points_grid.addWidget(remove, k, 5)
+            self._point_rows.append((x, y, remove))
+        self._points_grid.setColumnStretch(2, 1)
+        self._points_grid.setColumnStretch(4, 1)
+
+    # -- editing -----------------------------------------------------------
+
+    def points(self) -> list[tuple[float, float]]:
+        return [(x.value(), y.value()) for x, y, _ in self._point_rows]
+
+    def _points_edited(self, *_):
+        pts = self.points()
+        self.points_changed.emit(pts, self._closed.isChecked() and len(pts) >= 3)
+
+    def _remove_point(self, k: int):
+        pts = self.points()
+        if len(pts) > 2:
+            del pts[k]
+            self.points_changed.emit(pts, self._closed.isChecked() and len(pts) >= 3)
+
+    def _ceiling_clicked(self, _checked: bool):
+        self._to_ceiling.setTristate(False)             # a choice made: no more "mixed"
+        on = self._to_ceiling.checkState() != Qt.CheckState.Unchecked
+        self._to_ceiling.setChecked(on)
+        self._height.setEnabled(not on)
+        self.field_changed.emit("to_ceiling", on)
+
+
+def _show_value(spin: QDoubleSpinBox, values: set):
+    """One value: show it. Several (walls that differ): blank until edited."""
+    spin.blockSignals(True)
+    if len(values) == 1:
+        spin.setSpecialValueText("")
+        spin.setValue(next(iter(values)))
+    else:
+        spin.setSpecialValueText("—")                    # shown at the minimum
+        spin.setValue(spin.minimum())
+    spin.blockSignals(False)
 
 
 class SlabPanel(_BoxPanel):

@@ -151,12 +151,26 @@ instead. Virtual walls are **solid for everything** — planners and
 simulators — and only look see-through, to tell them from tracked
 obstacles.
 
-Press **+ Wall** (under the Obstacles table), then click the wall's start
-and end on the floor in the 3D view. Hold **Shift** to keep it straight
-along x or y; **Esc** cancels; dragging still pans the view. A new wall is
-10 cm thick and reaches the ceiling. Select it to fine-tune its ends,
-thickness, height (or *To ceiling*) and base under **Properties**, or to
-delete it. Walls show a ▦ in the table.
+Press **+ Wall** (under the Obstacles table), then click the wall's points
+on the floor in the 3D view — two for a straight wall, more for a wall
+that bends (one object, its corners closed). **Double-click** or press
+**Enter** to finish; click the **first point** again to close it into a
+loop (e.g. a pen around a table). Hold **Shift** to keep a segment straight
+along x or y; **Backspace** removes the last point; **Esc** cancels;
+dragging still pans the view. A new wall is 10 cm thick and reaches the
+ceiling. Walls show a ▦ in the table.
+
+Select a wall to fine-tune it under **Properties**: its points, *Closed*,
+thickness, height (or *To ceiling*) and base. All its segments share one
+size; **Split** makes each segment a wall of its own, e.g. to give one
+segment another height.
+
+**Several at once.** Ctrl- or Shift-click rows in the table to select
+several objects: a colour applies to all of them, and if they are all walls,
+so do Thickness, Height, *To ceiling* and Base (a field is blank where they
+differ). **Delete wall(s)**, or the **Delete** key in the table, removes the
+selected walls (tracked obstacles stay: they come from Motive). **Clear
+walls** removes every drawn wall, after asking.
 
 **A flat wall is a plate.** Untick *To ceiling* and make the wall thinner
 than it is thick — e.g. Height 5 cm, Thickness 2 m, Base 1.45 m — to get a

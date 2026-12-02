@@ -7,9 +7,11 @@ Renders:
   - Obstacle convex hulls (coloured, semi-transparent faces + wireframe)
   - Selected obstacle highlighted with brighter colour and outline
   - Camera positions as small dots (optional)
-  - Drawing walls (start_floor_pick): two clicks on the floor, with a
-    preview line; emits floor_segment_picked(start, end). With points=1
-    (placing a start / goal), one click: floor_point_picked(point)
+  - Drawing walls (start_floor_pick): clicks on the floor, previewed as a
+    line; double-click or Enter finishes, a click on the first point closes
+    the loop, Backspace drops the last point; emits floor_path_picked(points,
+    closed). With points=1 (placing a start / goal), one click:
+    floor_point_picked(point)
   - Pins (set_pins): the start and goal for path planning — a pole from
     the floor to the point, a dot and a ring; dashed for a target
   - Reconstruction (set_targets): each obstacle's saved pose as a ghost
@@ -43,6 +45,7 @@ from OpenGL.GL import (
     GL_LINE_LOOP,
     GL_LINE_SMOOTH,
     GL_LINE_STIPPLE,
+    GL_LINE_STRIP,
     GL_LINES,
     GL_MODELVIEW,
     GL_ONE_MINUS_SRC_ALPHA,
@@ -107,6 +110,7 @@ def _pan_step(dx: float, dy: float, azimuth_deg: float, scale: float) -> tuple[f
 
 
 _FOV_Y_DEG = 45.0     # gluPerspective in resizeGL
+_CLOSE_LOOP_M = 0.10  # a click this near the first point closes the wall
 
 
 def floor_point(mx: float, my: float, width: int, height: int, *, azimuth: float,
@@ -144,7 +148,7 @@ def _to_world(point, position, quaternion) -> tuple[float, float, float]:
 
 class Viewport3D(QOpenGLWidget):
 
-    floor_segment_picked = pyqtSignal(tuple, tuple)   # (x, y) start, (x, y) end
+    floor_path_picked    = pyqtSignal(list, bool)     # [(x, y), …], closed
     floor_point_picked   = pyqtSignal(tuple)          # (x, y)
     floor_pick_cancelled = pyqtSignal()
 
@@ -155,7 +159,7 @@ class Viewport3D(QOpenGLWidget):
         self._hulls:    dict[str, HullResult]   = {}
         self._boundary: BoundaryResult | None = None
         self._show_boundary = True
-        self._selected: str | None = None
+        self._selected: set[str] = set()
 
         # World-space pose per obstacle: name → (position, quaternion)
         # position  = (x, y, z)
@@ -189,14 +193,14 @@ class Viewport3D(QOpenGLWidget):
         # Poses that live updates do not replace (drawn walls): name → pose
         self._fixed_poses: dict[str, tuple] = {}
 
-        # Floor picking (drawing a wall): off, or waiting for 1st / 2nd click
+        # Floor picking (drawing a wall): off, or the points clicked so far
         self._picking = False
-        self._pick_points = 2
+        self._pick_points = 0                     # 0: a wall's points; 1: one point
 
         # Pins: name → (position (x, y, z), rgb, ghost) — start / goal
         self._pins: dict[str, tuple] = {}
         self._pin_guides: list[tuple] = []        # (from, to) lines (reconstruction)
-        self._pick_start: tuple[float, float] | None = None
+        self._pick_path: list[tuple[float, float]] = []
         self._pick_hover: tuple[float, float] | None = None
 
         self.setMinimumSize(400, 400)
@@ -269,15 +273,17 @@ class Viewport3D(QOpenGLWidget):
     # Floor picking (drawing a wall)
     # ------------------------------------------------------------------
 
-    def start_floor_pick(self, points: int = 2):
+    def start_floor_pick(self, points: int = 0):
         """
-        Wait for two clicks on the floor (a wall's ends, previewed as a line);
-        then emit floor_segment_picked. points=1: one click, then
+        Wait for clicks on the floor: a wall's points (previewed as a line)
+        until a double-click, Enter, or a click on the first point (closed);
+        then emit floor_path_picked. points=1: one click, then
         floor_point_picked.
         """
         self._picking = True
         self._pick_points = points
-        self._pick_start = self._pick_hover = None
+        self._pick_path = []
+        self._pick_hover = None
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setFocus()
@@ -286,32 +292,54 @@ class Viewport3D(QOpenGLWidget):
     def cancel_floor_pick(self, notify: bool = True):
         was = self._picking
         self._picking = False
-        self._pick_start = self._pick_hover = None
+        self._pick_path = []
+        self._pick_hover = None
         self.setMouseTracking(False)
         self.unsetCursor()
         self.update()
         if was and notify:
             self.floor_pick_cancelled.emit()
 
+    def finish_floor_path(self, closed: bool = False):
+        """Done drawing (double-click, Enter): emit the wall's points, if 2+."""
+        if not self._picking or self._pick_points == 1 or len(self._pick_path) < 2:
+            return
+        path = list(self._pick_path)
+        self.cancel_floor_pick(notify=False)
+        self.floor_path_picked.emit(path, closed and len(path) >= 3)
+
+    def undo_floor_point(self):
+        """Backspace: drop the last point clicked."""
+        if self._picking and self._pick_path:
+            self._pick_path.pop()
+            self.update()
+
     @property
     def picking(self) -> bool:
         return self._picking
 
     def _floor_at(self, pos: QPoint, straight: bool) -> tuple[float, float] | None:
-        """The floor point under the mouse, to the cm; straight = along x or y from the start."""
+        """The floor point under the mouse, to the cm; straight = along x or y from the last point."""
         hit = floor_point(pos.x(), pos.y(), self.width(), self.height(),
                           azimuth=self._azimuth, elevation=self._elevation,
                           distance=self._distance, pan=(self._pan_x, self._pan_y))
         if hit is None:
             return None
         x, y = round(hit[0], 2), round(hit[1], 2)
-        if straight and self._pick_start is not None:
-            sx, sy = self._pick_start
+        if straight and self._pick_path:
+            sx, sy = self._pick_path[-1]
             if abs(x - sx) >= abs(y - sy):
                 y = sy
             else:
                 x = sx
         return x, y
+
+    def _closes_loop(self, point) -> bool:
+        """A click on (near) the first point, with 3+ points: closes the wall."""
+        if len(self._pick_path) < 3:
+            return False
+        fx, fy = self._pick_path[0]
+        return math.hypot(point[0] - fx, point[1] - fy) <= _CLOSE_LOOP_M
 
     def _pick_click(self, pos: QPoint, straight: bool):
         point = self._floor_at(pos, straight)
@@ -321,30 +349,34 @@ class Viewport3D(QOpenGLWidget):
             self.cancel_floor_pick(notify=False)
             self.floor_point_picked.emit(point)
             return
-        if self._pick_start is None:
-            self._pick_start = point
-            self.update()
+        if self._closes_loop(point):
+            self.finish_floor_path(closed=True)
             return
-        start = self._pick_start
-        self.cancel_floor_pick(notify=False)
-        self.floor_segment_picked.emit(start, point)
+        self._pick_path.append(point)
+        self.update()
 
     def _draw_pick_preview(self):
-        """The wall being drawn: its start, and a line to the mouse."""
+        """The wall being drawn: its points, and a line on to the mouse."""
         glDisable(GL_DEPTH_TEST)
-        glPointSize(9.0)
         glColor4f(*to_rgb("#F1C40F"), 1.0)
+        path = list(self._pick_path)
+        if self._pick_hover is not None:
+            path.append(self._pick_hover)
+        glPointSize(9.0)
         glBegin(GL_POINTS)
-        for p in (self._pick_start, self._pick_hover):
-            if p is not None:
-                glVertex3f(p[0], p[1], 0.0)
+        for x, y in path:
+            glVertex3f(x, y, 0.0)
         glEnd()
-        if self._pick_start and self._pick_hover:
-            (x0, y0), (x1, y1) = self._pick_start, self._pick_hover
+        if self._pick_hover is not None and self._closes_loop(self._pick_hover):
+            glPointSize(16.0)                       # the first point: click it to close
+            glBegin(GL_POINTS)
+            glVertex3f(*self._pick_path[0], 0.0)
+            glEnd()
+        if len(path) >= 2:
             glLineWidth(3.0)
-            glBegin(GL_LINES)
-            glVertex3f(x0, y0, 0.0)
-            glVertex3f(x1, y1, 0.0)
+            glBegin(GL_LINE_STRIP)
+            for x, y in path:
+                glVertex3f(x, y, 0.0)
             glEnd()
         glEnable(GL_DEPTH_TEST)
 
@@ -409,9 +441,9 @@ class Viewport3D(QOpenGLWidget):
         self._status_colours = dict(colours)
         self.update()
 
-    def set_selected(self, name: str | None):
-        """Highlight the named obstacle (or clear selection if None)."""
-        self._selected = name
+    def set_selected(self, names):
+        """Highlight the named obstacle(s): a name, a list of names, or None."""
+        self._selected = {names} if isinstance(names, str) else set(names or ())
         self.update()
 
     def set_boundary_visible(self, visible: bool):
@@ -421,7 +453,7 @@ class Viewport3D(QOpenGLWidget):
     def clear(self):
         self._hulls.clear()
         self._boundary    = None
-        self._selected    = None
+        self._selected    = set()
         self._colour_map.clear()
         self._poses.clear()
         self._targets.clear()
@@ -471,7 +503,7 @@ class Viewport3D(QOpenGLWidget):
 
         for name, hull in self._hulls.items():
             colour    = self._status_colours.get(name) or self._colour(name)
-            selected  = (name == self._selected)
+            selected  = name in self._selected
             pose      = self._poses.get(name)
             if name in self._targets:
                 self._draw_ghost(hull, colour, self._targets[name])
@@ -776,6 +808,13 @@ class Viewport3D(QOpenGLWidget):
 
         self.update()
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        # Drawing a wall: a double-click finishes it (its first click placed the point)
+        if self._picking and event.button() == Qt.MouseButton.LeftButton:
+            self.finish_floor_path()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent):
         # Drawing a wall: a left click (not a drag, which still pans) places a point
         if (self._picking and event.button() == Qt.MouseButton.LeftButton
@@ -795,9 +834,13 @@ class Viewport3D(QOpenGLWidget):
         self.update()
 
     def keyPressEvent(self, event):
-        """Reset view on R key; Esc stops drawing a wall."""
+        """Reset view on R key. Drawing a wall: Enter finishes, Backspace undoes, Esc cancels."""
         if event.key() == Qt.Key.Key_Escape and self._picking:
             self.cancel_floor_pick()
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._picking:
+            self.finish_floor_path()
+        elif event.key() == Qt.Key.Key_Backspace and self._picking:
+            self.undo_floor_point()
         elif event.key() == Qt.Key.Key_R:
             self._azimuth   =  45.0
             self._elevation =  30.0

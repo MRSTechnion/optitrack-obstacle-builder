@@ -52,7 +52,8 @@ logger = logging.getLogger(__name__)
 # 1.1: optional "shape" and "parts" per model (frame obstacles), "type":
 #      "virtual" models (walls and slabs drawn in the tool), "holes",
 #      "to_ceiling", "ceiling_m", and "planning" (start / goal)
-_SCHEMA_VERSION = "1.1"
+# 1.2: a wall's "shape" has "points" (and "closed") instead of "start" / "end"
+_SCHEMA_VERSION = "1.2"
 
 
 # ---------------------------------------------------------------------------

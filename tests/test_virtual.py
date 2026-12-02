@@ -62,7 +62,7 @@ def test_subtract_a_hole_leaves_convex_pieces_of_the_rest():
 
 
 def test_wall_through_a_vertical_gate_gets_its_hole(tmp_path):
-    wall = WallSpec(start=(-2.0, 2.0), end=(2.0, 2.0), thickness=0.1)     # along the gate
+    wall = WallSpec.line((-2.0, 2.0), (2.0, 2.0), thickness=0.1)     # along the gate
     _, hulls, world = _scene(tmp_path, {"wall_1": wall})
     assert hulls["wall_1"].holes == ["vgate"] and hulls["wall_1"].parts
     assert not world.collides(Sphere(0.3), (0.0, 2.0, 1.0))                 # through the gate
@@ -73,8 +73,8 @@ def test_wall_through_a_vertical_gate_gets_its_hole(tmp_path):
 
 
 def test_wall_across_or_beside_a_gate_has_no_hole(tmp_path):
-    across = WallSpec(start=(0.0, 0.0), end=(0.0, 4.0))                   # perpendicular
-    beside = WallSpec(start=(-2.0, 3.0), end=(2.0, 3.0))                   # parallel, 1 m away
+    across = WallSpec.line((0.0, 0.0), (0.0, 4.0))                   # perpendicular
+    beside = WallSpec.line((-2.0, 3.0), (2.0, 3.0))                   # parallel, 1 m away
     _, hulls, _ = _scene(tmp_path, {"across": across, "beside": beside})
     assert hulls["across"].holes == [] and hulls["across"].parts is None
     assert hulls["beside"].holes == []
@@ -82,7 +82,7 @@ def test_wall_across_or_beside_a_gate_has_no_hole(tmp_path):
 
 def test_two_gates_in_one_wall(tmp_path):
     other = [(x + 2.0, y, z) for x, y, z in _VGATE]
-    wall = WallSpec(start=(-1.5, 2.0), end=(3.5, 2.0))
+    wall = WallSpec.line((-1.5, 2.0), (3.5, 2.0))
     _, hulls, world = _scene(tmp_path, {"wall_1": wall}, gates=(("g1", _VGATE), ("g2", other)))
     assert sorted(hulls["wall_1"].holes) == ["g1", "g2"]
     assert not world.collides(Sphere(0.3), (0.0, 2.0, 1.0))
@@ -105,7 +105,7 @@ def test_open_bottom_is_ignored_for_a_horizontal_frame():
 
 
 def test_wall_to_ceiling_follows_the_ceiling():
-    wall = WallSpec(start=(0, 0), end=(1, 0), base=0.5, height=1.0)        # to_ceiling by default
+    wall = WallSpec.line((0, 0), (1, 0), base=0.5, height=1.0)        # to_ceiling by default
     hull, body = build_box("w", wall, ceiling=2.5)
     top = (Rotation.from_quat(body.orientation.as_tuple()).apply(hull.vertices)
            + body.position.as_tuple())[:, 2]
@@ -128,7 +128,7 @@ def test_extend_to_ceiling():
 
 
 def test_session_round_trip(tmp_path):
-    wall = WallSpec(start=(-2.0, 2.0), end=(2.0, 2.0))
+    wall = WallSpec.line((-2.0, 2.0), (2.0, 2.0))
     slab = SlabSpec(corner_a=(0.5, -1.5), corner_b=(3.5, 1.5), base=1.475)
     d, hulls, _ = _scene(tmp_path, {"wall_1": wall, "slab_1": slab},
                          gates=(("vgate", _VGATE), ("hgate", _HGATE)))
@@ -145,7 +145,7 @@ def test_session_round_trip(tmp_path):
 
 def test_flat_wall_around_a_horizontal_gate(tmp_path):
     """A wall thicker than it is tall, turned any way, works as a plate: the hoop cuts it."""
-    plate = WallSpec(start=(1.0, -1.0), end=(3.0, 1.0), thickness=2.0, height=0.05,
+    plate = WallSpec.line((1.0, -1.0), (3.0, 1.0), thickness=2.0, height=0.05,
                      base=1.475, to_ceiling=False)                 # diagonal, 2 m wide
     _, hulls, world = _scene(tmp_path, {"plate": plate}, gates=(("hgate", _HGATE),))
     assert hulls["plate"].holes == ["hgate"]

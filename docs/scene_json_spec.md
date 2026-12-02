@@ -21,7 +21,7 @@ orientations and meshes in a session use it. The
 
 ```json
 {
-  "version": "1.1",
+  "version": "1.2",
   "convention": "z_up",
   "origin": "optitrack",
   "units": "metres",
@@ -100,21 +100,27 @@ see-through to tell it apart. It has no markers (`marker_count` 0) and its
 `shape` says how it was drawn, in the world frame:
 
 ```json
-"shape": {"type": "wall", "start": [1.0, 0.0], "end": [1.0, 2.0],
-          "thickness": 0.1, "height": 3.1, "base": 0.0, "to_ceiling": true}
+"shape": {"type": "wall", "points": [[1.0, 0.0], [1.0, 2.0], [2.5, 2.0]],
+          "closed": false, "thickness": 0.1, "height": 3.1, "base": 0.0,
+          "to_ceiling": true}
 "shape": {"type": "slab", "corner_a": [0.5, -1.5], "corner_b": [3.5, 1.5],
           "base": 1.475, "thickness": 0.05}
 ```
 
-A wall's `start` and `end` are the (x, y) ends of its centre line; it stands
-from `base` up to `base + height` (`to_ceiling`: it was drawn to reach the
-ceiling; `height` is then the height it got). A `slab` (from earlier versions
-of the tool) is the rectangle with corners `corner_a`, `corner_b`, from
-`base` up `thickness`.
+A wall's `points` are the (x, y) points of its centre line, in order: two
+for a straight wall, more for one that bends (`closed`: the last point also
+joins the first). Every segment has the same `thickness` and stands from
+`base` up to `base + height` (`to_ceiling`: it was drawn to reach the
+ceiling; `height` is then the height it got); the outside of each bend is
+filled (mitred, or cut off at bends sharper than 120°). Version 1.1 wrote
+`start` and `end` instead of `points` (a straight wall). A `slab` (from
+earlier versions of the tool) is the rectangle with corners `corner_a`,
+`corner_b`, from `base` up `thickness`.
 
-`holes` lists the gates whose openings were cut out of it; it then has
-`parts` (its convex pieces), like a frame. Its STL and pose are written like
-any model.
+`holes` lists the gates whose openings were cut out of it. A wall with
+holes or bends has `parts` (its convex pieces), like a frame. Its STL and
+pose are written like any model (a wall's pose is that of its first
+segment).
 
 ## Start and goal (`planning`)
 

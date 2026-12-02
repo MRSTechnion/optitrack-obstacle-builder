@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import QFile, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
@@ -186,7 +187,8 @@ class MainWindow(QMainWindow):
         self._planning: dict = {}
         self._placing: str | None = None          # "start" / "goal" while placing one
         self._colours: dict[str, str] = {}        # colours chosen in the app (name → #hex)
-        self._selected_obstacle: str | None = None
+        self._selected_obstacle: str | None = None   # when exactly one is selected
+        self._selection: list[str] = []             # all selected (Ctrl / Shift + click)
         self._boundary = None      # BoundaryResult or None
         # A saved session opened with File → Open session (read-only view)
         self._session = None       # LoadedSession or None
@@ -230,7 +232,7 @@ class MainWindow(QMainWindow):
         splitter.setHandleWidth(2)
 
         self._viewport = Viewport3D(self)
-        self._viewport.floor_segment_picked.connect(self._on_floor_segment)
+        self._viewport.floor_path_picked.connect(self._on_floor_path)
         self._viewport.floor_pick_cancelled.connect(self._on_floor_pick_cancelled)
         self._viewport.floor_point_picked.connect(self._on_floor_point)
         splitter.addWidget(self._viewport)
@@ -318,21 +320,30 @@ class MainWindow(QMainWindow):
 
         self._obstacle_table = ObstacleTable(self)
         self._obstacle_table.setMinimumHeight(170)
-        self._obstacle_table.selection_changed.connect(self._on_obstacle_selected)
+        self._obstacle_table.selection_changed.connect(self._on_obstacles_selected)
         self._obstacle_table.name_changed.connect(self._on_obstacle_renamed)
+        self._obstacle_table.delete_pressed.connect(self._delete_selected_walls)
         self._btn_wall = QPushButton("+ Wall")
         self._btn_wall.setCheckable(True)
         self._btn_wall.setToolTip(
-            "Draw a virtual wall: click its start and end on the floor in the 3D view\n"
-            "(Shift: straight along x or y; Esc: cancel). Solid for planners and\n"
-            "simulators; a gate in it cuts a hole. Make it flat (thicker than it is\n"
-            "tall, not to the ceiling) for a plate around a horizontal gate.")
+            "Draw a virtual wall: click its points on the floor in the 3D view;\n"
+            "double-click or Enter to finish, click the first point to close it\n"
+            "(Shift: straight along x or y; Backspace: undo a point; Esc: cancel).\n"
+            "Solid for planners and simulators; a gate in it cuts a hole. Make it\n"
+            "flat (thicker than it is tall, not to the ceiling) for a plate around\n"
+            "a horizontal gate.")
         self._btn_wall.toggled.connect(lambda on: self._on_draw_button("wall", on))
+        self._btn_clear_walls = QPushButton("Clear walls")
+        self._btn_clear_walls.setToolTip("Delete every wall drawn here (asks first)")
+        self._btn_clear_walls.clicked.connect(self._on_clear_walls)
         obstacles = QWidget()
         obs_layout = QVBoxLayout(obstacles)
         obs_layout.setContentsMargins(0, 0, 0, 0)
         obs_layout.addWidget(self._obstacle_table, stretch=1)
-        obs_layout.addWidget(self._btn_wall)
+        wall_row = QHBoxLayout()
+        wall_row.addWidget(self._btn_wall, stretch=1)
+        wall_row.addWidget(self._btn_clear_walls)
+        obs_layout.addLayout(wall_row)
         self._obstacles_group = self._section("Obstacles", "obstacles", obstacles)
         layout.addWidget(self._obstacles_group, stretch=1)
 
@@ -345,9 +356,11 @@ class MainWindow(QMainWindow):
         self._shape_panel.ceiling_changed.connect(self._on_to_ceiling)
         self._wall_panel = WallPanel(self)
         self._slab_panel = SlabPanel(self)
+        self._wall_panel.points_changed.connect(self._on_wall_points)
+        self._wall_panel.field_changed.connect(self._on_wall_field)
+        self._wall_panel.split_requested.connect(self._split_selected_wall)
         for panel in (self._wall_panel, self._slab_panel):
-            panel.spec_changed.connect(self._on_wall_changed)
-            panel.delete_requested.connect(self._delete_selected_wall)
+            panel.delete_requested.connect(self._delete_selected_walls)
         self._props_stack = QStackedWidget()
         self._props_stack.addWidget(self._shape_panel)
         self._props_stack.addWidget(self._wall_panel)
@@ -361,7 +374,7 @@ class MainWindow(QMainWindow):
         props_layout.addLayout(colour_row)
         props_layout.addWidget(self._props_stack)
         self._properties = props
-        self._props_hint = QLabel("Select an obstacle in the table.")
+        self._props_hint = QLabel("Select an obstacle in the table\n(Ctrl / Shift + click: several).")
         self._props_hint.setStyleSheet("color: gray; padding: 4px 8px;")
         outer = QWidget()                               # the hint, or the selection's properties
         outer_layout = QVBoxLayout(outer)
@@ -638,19 +651,21 @@ class MainWindow(QMainWindow):
                                          editable=(live or mock) and not viewing and not recon)
         # (also when its frame could not be built, to switch it back to solid)
         sel = self._selected_obstacle
+        many = len(self._selection) > 1 and all(n in self._hulls for n in self._selection)
         editable = (sel in self._hulls or sel in self._frames or sel in self._skipped_bodies
-                    or sel in self._walls)
+                    or sel in self._walls or many)
         shown = editable or (viewing and sel in self._hulls)   # a saved one: shown, read-only
         self._properties.setVisible(shown)
         self._props_hint.setVisible(not shown)
         self._properties.setEnabled(editable and not viewing and not recon)
         if not editable:
             self._shape_panel.show_spec(None)
-            self._props_stack.setCurrentWidget(self._shape_panel)
+            self._show_page(self._shape_panel)
         # Walls are drawn on a live (or mock) scene, like the obstacles
         self._btn_wall.setEnabled((live or mock) and not viewing and not recon)
         if not self._btn_wall.isEnabled() and self._btn_wall.isChecked():
             self._btn_wall.setChecked(False)
+        self._btn_clear_walls.setEnabled(self._btn_wall.isEnabled() and bool(self._walls))
 
         # Status dot colour: live green, mock amber, saved session blue
         colour = "#27ae60" if live else "#f39c12" if mock else "#2e86de" if viewing else "#c0392b"
@@ -695,6 +710,7 @@ class MainWindow(QMainWindow):
         self._hulls          = {}
         self._skipped_bodies = []
         self._selected_obstacle = None
+        self._selection      = []
         self._planning       = {}
         self._boundary       = None
         self._session        = None
@@ -1083,9 +1099,14 @@ class MainWindow(QMainWindow):
             bodies        = bodies,
             cameras       = self._world_frame.cameras if self._world_frame else None,
         )
-        if self._selected_obstacle is not None:              # keep the selection
-            self._obstacle_table.select_by_name(self._selected_obstacle)
-            self._show_properties(self._selected_obstacle)
+        self._selection = [n for n in self._selection
+                           if n in self._hulls or n in self._skipped_bodies]
+        if self._selection:                                  # keep the selection
+            self._obstacle_table.blockSignals(True)
+            self._obstacle_table.select_names(self._selection)
+            self._obstacle_table.blockSignals(False)
+            self._viewport.set_selected(self._selection)
+            self._show_properties(self._selection)
         self._update_ui_state()
 
         self.geometry_updated.emit()
@@ -1119,23 +1140,49 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(str)
     def _on_obstacle_selected(self, name: str):
-        """Highlight the selected obstacle in the viewport."""
-        self._selected_obstacle = name
-        self._viewport.set_selected(name)
-        self._show_properties(name)
+        """One obstacle selected (reconstruction's table)."""
+        self._on_obstacles_selected([name])
+
+    def _on_obstacles_selected(self, names: list):
+        """Highlight the selected obstacle(s) in the viewport, show their properties."""
+        self._selection = list(names)
+        self._selected_obstacle = names[0] if len(names) == 1 else None
+        self._viewport.set_selected(names)
+        if names:
+            self._show_properties(names)
         self._update_ui_state()
 
-    def _show_properties(self, name: str):
-        """Fill the Properties section for the selected obstacle."""
+    def _selected_walls(self) -> list[str]:
+        return [n for n in self._selection if n in self._walls]
+
+    def _show_properties(self, names):
+        """
+        Fill the Properties section: one obstacle, or several — their colour,
+        and, if they are all walls, their sizes.
+        """
+        names = [names] if isinstance(names, str) else list(names)
+        hulls = [self._hulls[n] for n in names if n in self._hulls]
+        if hulls and hulls[0].colour:
+            self._colour_button.set_colour(hulls[0].colour)
+        if len(names) > 1:
+            walls = [self._walls[n] for n in names if n in self._walls]
+            if len(walls) == len(names):
+                self._wall_panel.show_specs(walls, self._ceiling_spin.value())
+                self._wall_panel.show_holes(sorted({g for h in hulls for g in h.holes}))
+                self._show_page(self._wall_panel)
+                self._props_stack.setVisible(True)
+            else:
+                self._props_stack.setVisible(False)       # mixed kinds: the colour only
+            return
+        self._props_stack.setVisible(True)
+        name = names[0]
         hull = self._hulls.get(name)
-        if hull is not None and hull.colour:
-            self._colour_button.set_colour(hull.colour)
         spec = self._walls.get(name) or (hull.wall if hull is not None else None)
         if spec is not None:                                  # a drawn wall / slab
             panel = self._slab_panel if isinstance(spec, SlabSpec) else self._wall_panel
             panel.show_spec(spec, self._ceiling_spin.value())
             panel.show_holes(hull.holes if hull is not None else [])
-            self._props_stack.setCurrentWidget(panel)
+            self._show_page(panel)
             return
         horizontal = False
         if hull is not None and hull.opening is not None:
@@ -1146,7 +1193,16 @@ class MainWindow(QMainWindow):
             to_ceiling = name in self._to_ceiling or bool(hull and hull.to_ceiling),
             horizontal = horizontal,
         )
-        self._props_stack.setCurrentWidget(self._shape_panel)
+        self._show_page(self._shape_panel)
+
+    def _show_page(self, page: QWidget):
+        """Show one Properties page; the others take no room (the stack fits it)."""
+        for k in range(self._props_stack.count()):
+            w = self._props_stack.widget(k)
+            policy = QSizePolicy.Policy.Preferred if w is page else QSizePolicy.Policy.Ignored
+            w.setSizePolicy(policy, policy)
+        self._props_stack.setCurrentWidget(page)
+        self._props_stack.adjustSize()
 
     def _fill_colours(self, hulls: dict):
         """Give every obstacle its colour: chosen in the app, saved, or by order."""
@@ -1157,11 +1213,11 @@ class MainWindow(QMainWindow):
                 hull.colour = VIRTUAL_WALL_COLOUR if hull.virtual else default_colour(i)
 
     def _on_colour_changed(self, colour: str):
-        """Colour picker: the selected obstacle's colour (saved with the session)."""
-        sel = self._selected_obstacle
-        if sel is None or self._session is not None:
+        """Colour picker: the selected obstacles' colour (saved with the session)."""
+        if not self._selection or self._session is not None:
             return
-        self._colours[sel] = colour
+        for name in self._selection:
+            self._colours[name] = colour
         self._rebuild_geometry()
 
     # ------------------------------------------------------------------
@@ -1173,29 +1229,33 @@ class MainWindow(QMainWindow):
         if on:
             self._drawing = kind
             self._viewport.start_floor_pick()
-            self._set_status("Draw a wall: click its start and end on the floor "
-                             "(Shift: straight, Esc: cancel; drag still pans).")
+            self._set_status("Draw a wall: click its points on the floor; double-click or "
+                             "Enter to finish, click the first point to close it (Shift: "
+                             "straight, Backspace: undo a point, Esc: cancel).")
         elif self._drawing == kind:
             self._drawing = None
             if self._viewport.picking:
                 self._viewport.cancel_floor_pick(notify=False)
 
-    def _on_floor_segment(self, start: tuple, end: tuple):
-        """Two floor clicks: add the wall being drawn between them."""
+    def _on_floor_path(self, points: list, closed: bool):
+        """The wall drawn on the floor: add it."""
         self._btn_wall.setChecked(False)
-        spec = WallSpec(start=tuple(start), end=tuple(end))
-        if spec.length < 0.01:
+        spec = WallSpec(tuple(points), closed=closed)
+        if not spec.segments():
             self._set_status("No wall added: draw it longer.")
             return
+        name = self._new_wall_name()
+        self._walls[name] = spec
+        self._selection, self._selected_obstacle = [name], name
+        self._rebuild_geometry()
+        self._set_status(f"Added {name} — adjust it under Properties.")
+
+    def _new_wall_name(self) -> str:
         taken = set(self._hulls) | set(self._walls) | set(self._skipped_bodies)
         n = 1
         while f"wall_{n}" in taken:
             n += 1
-        name = f"wall_{n}"
-        self._walls[name] = spec
-        self._selected_obstacle = name
-        self._rebuild_geometry()
-        self._set_status(f"Added {name} — adjust it under Properties.")
+        return f"wall_{n}"
 
     def _on_to_ceiling(self, on: bool):
         """Shape panel: extend the selected obstacle (solid or frame) up to the ceiling."""
@@ -1249,21 +1309,76 @@ class MainWindow(QMainWindow):
         self._btn_wall.setChecked(False)
         self._set_status("Drawing cancelled.")
 
-    def _on_wall_changed(self, spec):
+    def _on_wall_points(self, points: list, closed: bool):
+        """Wall panel: the selected wall's points edited."""
         sel = self._selected_obstacle
         if sel in self._walls:
-            self._walls[sel] = spec
+            self._walls[sel] = replace(self._walls[sel], points=tuple(points), closed=closed)
             self._rebuild_geometry()
 
-    def _delete_selected_wall(self):
-        sel = self._selected_obstacle
-        if sel in self._walls:
-            del self._walls[sel]
-            self._colours.pop(sel, None)
-            self._selected_obstacle = None
-            self._viewport.set_selected(None)
+    def _on_wall_field(self, field: str, value):
+        """Wall panel: a size set — for every selected wall."""
+        names = self._selected_walls()
+        for name in names:
+            self._walls[name] = replace(self._walls[name], **{field: value})
+        if names:
             self._rebuild_geometry()
-            self._set_status(f"Deleted {sel}.")
+
+    def _split_selected_wall(self):
+        """Wall panel → Split: one straight wall per segment, all selected."""
+        sel = self._selected_obstacle
+        spec = self._walls.get(sel)
+        if spec is None or len(spec.segments()) < 2:
+            return
+        names = []
+        for k, part in enumerate(spec.split()):
+            name = sel if k == 0 else self._new_wall_name()
+            self._walls[name] = part
+            if sel in self._colours:
+                self._colours[name] = self._colours[sel]
+            names.append(name)
+        self._selection = names
+        self._selected_obstacle = None
+        self._rebuild_geometry()
+        self._set_status(f"Split {sel} into {len(names)} walls: {', '.join(names)}.")
+
+    def _delete_selected_walls(self):
+        """Delete the selected walls (Properties → Delete, or the Delete key)."""
+        names = self._selected_walls()
+        if not names or self._session is not None or self._recon_session is not None:
+            return
+        self._remove_walls(names)
+        self._set_status(f"Deleted {', '.join(names)}.")
+
+    def _on_clear_walls(self):
+        """Clear walls: delete every drawn wall, after asking."""
+        if not self._walls:
+            return
+        n = len(self._walls)
+        if not self._confirm("Clear walls",
+                             f"Delete all {n} wall{'s' if n > 1 else ''} drawn here?\n"
+                             "This cannot be undone."):
+            return
+        self._remove_walls(list(self._walls))
+        self._set_status(f"Deleted {n} wall{'s' if n > 1 else ''}.")
+
+    def _remove_walls(self, names: list[str]):
+        for name in names:
+            self._walls.pop(name, None)
+            self._colours.pop(name, None)
+        self._selection = [n for n in self._selection if n not in names]
+        if self._selected_obstacle in names:
+            self._selected_obstacle = None
+        self._viewport.set_selected(self._selection)
+        self._rebuild_geometry()
+
+    def _confirm(self, title: str, text: str) -> bool:
+        """Ask yes / no (tests replace this)."""
+        answer = QMessageBox.question(
+            self, title, text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Yes
 
     def _on_shape_changed(self, spec):
         """Shape panel: build the selected obstacle as a solid or a frame."""
@@ -1302,6 +1417,7 @@ class MainWindow(QMainWindow):
             self._to_ceiling.add(new_name)
         if self._selected_obstacle == old_name:
             self._selected_obstacle = new_name
+        self._selection = [new_name if n == old_name else n for n in self._selection]
 
         # Also update the rigid body name so scene.json is consistent
         for body in self._current_bodies():

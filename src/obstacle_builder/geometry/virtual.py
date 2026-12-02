@@ -3,14 +3,17 @@ Virtual geometry drawn in the tool — not tracked by Motive, but solid for
 planners and simulators alike (they stand in for real walls, which would
 block the cameras).
 
-    WallSpec  : a wall standing on the floor between two points
-    SlabSpec  : a horizontal plate between two corners, at a height
+    WallSpec  : a wall standing on the floor along a line of points — one
+                segment, or several (a segmented wall), optionally closed
+    SlabSpec  : a horizontal plate between two corners (old sessions only)
     Opening   : a gate's opening in the world (from a frame obstacle)
 
-build_box() turns a wall or slab into a box; where a gate sits in it (its
-plane roughly parallel to the box's large faces, its centre inside the
-box), the gate's opening is cut out. "Box minus openings" is built from
-convex pieces — every consumer (MuJoCo, FCL, Gazebo collision) needs those:
+build_box() turns a wall into boxes, one per segment, and fills the outside
+of each bend with a wedge, so nothing slips through the corner. Where a gate
+sits in a segment (its plane roughly parallel to the segment's large faces,
+its centre inside it), the gate's opening is cut out. "Box minus openings"
+is built from convex pieces — every consumer (MuJoCo, FCL, Gazebo collision)
+needs those:
 
     for each side of an opening, the part of the box outside that side and
     inside the sides before it is one convex piece (half-plane clipping);
@@ -25,7 +28,8 @@ World frame: Z-up, metres.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
@@ -47,6 +51,9 @@ _HOLE_SLACK_M = 0.05
 
 _MIN_PIECE_AREA_M2 = 1e-6
 
+# Bends sharper than this are bevelled, not mitred (1 + cos: 0.5 → 120° turn)
+_MITRE_MIN = 0.5
+
 
 # ---------------------------------------------------------------------------
 # Specs
@@ -55,47 +62,77 @@ _MIN_PIECE_AREA_M2 = 1e-6
 @dataclass
 class WallSpec:
     """
-    A virtual wall: a box standing between two floor points.
+    A virtual wall: boxes standing along a line of floor points.
 
-    start, end : (x, y) of the wall's centre line ends
+    points     : (x, y) of the wall's centre line, in order (2 for one segment)
     thickness  : across the wall
     height     : from its base up (used when not to_ceiling)
     base       : height of its bottom above the floor
     to_ceiling : reach up to the ceiling instead of `height`
+    closed     : also join the last point back to the first (3+ points)
     """
-    start:      tuple[float, float]
-    end:        tuple[float, float]
+    points:     tuple[tuple[float, float], ...]
     thickness:  float = 0.10
     height:     float = 2.0
     base:       float = 0.0
     to_ceiling: bool  = True
+    closed:     bool  = False
+
+    def __post_init__(self):
+        self.points = tuple((float(x), float(y)) for x, y in self.points)
+
+    @classmethod
+    def line(cls, start, end, **kw) -> WallSpec:
+        """A straight wall from start to end."""
+        return cls((tuple(start), tuple(end)), **kw)
+
+    @property
+    def start(self) -> tuple[float, float]:
+        return self.points[0]
+
+    @property
+    def end(self) -> tuple[float, float]:
+        return self.points[-1]
+
+    def segments(self) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        """(from, to) of each segment long enough to build, in order."""
+        pts = [p for k, p in enumerate(self.points)
+               if k == 0 or _dist(p, self.points[k - 1]) >= MIN_WALL_LENGTH_M]
+        if self.closed and len(pts) >= 3 and _dist(pts[0], pts[-1]) < MIN_WALL_LENGTH_M:
+            pts.pop()
+        segs = list(pairwise(pts))
+        if self.closed and len(pts) >= 3:
+            segs.append((pts[-1], pts[0]))
+        return segs
 
     @property
     def length(self) -> float:
-        return float(np.hypot(self.end[0] - self.start[0], self.end[1] - self.start[1]))
+        return float(sum(_dist(a, b) for a, b in self.segments()))
 
     def effective_height(self, ceiling: float | None) -> float:
         if self.to_ceiling and ceiling is not None and ceiling > self.base:
             return ceiling - self.base
         return self.height
 
-    def box(self, ceiling: float | None):
-        """(centre, yaw, size (length, thickness, height)) of the wall's box."""
-        (x0, y0), (x1, y1) = self.start, self.end
-        h = self.effective_height(ceiling)
-        centre = np.array([(x0 + x1) / 2, (y0 + y1) / 2, self.base + h / 2])
-        return centre, float(np.arctan2(y1 - y0, x1 - x0)), np.array([self.length, self.thickness, h])
+    def split(self) -> list[WallSpec]:
+        """One straight wall per segment, the same size (each then edited alone)."""
+        return [replace(self, points=(a, b), closed=False) for a, b in self.segments()]
 
     def to_dict(self, ceiling: float | None = None) -> dict:
-        return {"type": "wall", "start": _r(self.start), "end": _r(self.end),
+        return {"type": "wall", "points": [_r(p) for p in self.points], "closed": self.closed,
                 "thickness": _r(self.thickness), "height": _r(self.effective_height(ceiling)),
                 "base": _r(self.base), "to_ceiling": self.to_ceiling}
 
     @classmethod
     def from_dict(cls, d: dict) -> WallSpec:
-        return cls(start=tuple(d["start"]), end=tuple(d["end"]),
+        points = d.get("points") or (d["start"], d["end"])     # 1.1 had start / end
+        return cls(points=tuple(tuple(p) for p in points), closed=d.get("closed", False),
                    thickness=d.get("thickness", 0.10), height=d.get("height", 2.0),
                    base=d.get("base", 0.0), to_ceiling=d.get("to_ceiling", False))
+
+
+def _dist(a, b) -> float:
+    return float(np.hypot(b[0] - a[0], b[1] - a[1]))
 
 
 @dataclass
@@ -162,20 +199,76 @@ def build_box(
     openings: list[Opening] = (),
 ) -> tuple[HullResult, RigidBody] | None:
     """
-    A drawn wall or slab: its geometry (body frame: centred, turned by its
-    yaw) with the openings of the gates in it cut out, and the stand-in rigid
-    body that carries its pose. None if it is too small.
+    A drawn wall (or an old session's slab): its geometry with the openings
+    of the gates in it cut out, and the stand-in rigid body that carries its
+    pose. A wall's pose is that of its first segment (centred, turned by its
+    yaw); its other segments and the wedges at its bends are placed relative
+    to it. None if it is too small.
     """
-    centre, yaw, size = spec.box(ceiling)
-    if isinstance(spec, WallSpec) and spec.length < MIN_WALL_LENGTH_M:
+    if isinstance(spec, SlabSpec):
+        centre, yaw, size = spec.box(ceiling)
+        boxes = [(centre, yaw, size)]
+    else:
+        h = spec.effective_height(ceiling)
+        boxes = [_segment_box(a, b, spec.thickness, spec.base, h) for a, b in spec.segments()]
+    if not boxes or any((size < MIN_SIZE_M).any() for _, _, size in boxes):
         return None
-    if (size < MIN_SIZE_M).any():
+
+    centre0, yaw0 = boxes[0][0], boxes[0][1]
+    rot0 = Rotation.from_euler("z", yaw0)
+
+    def to_body(vertices, centre, rot):
+        return rot0.inv().apply(rot.apply(vertices) + centre - centre0)
+
+    parts, volume, cut = [], 0.0, []
+    for centre, yaw, size in boxes:
+        rot = Rotation.from_euler("z", yaw)
+        pieces, holes, v = _box_pieces(centre, rot, size, openings)
+        parts += [(to_body(verts, centre, rot), faces) for verts, faces in pieces]
+        volume += v
+        cut += [n for n in holes if n not in cut]
+    if isinstance(spec, WallSpec):
+        for wedge, v in _corner_wedges(spec, ceiling):
+            parts.append((to_body(wedge[0], np.zeros(3), Rotation.identity()), wedge[1]))
+            volume += v
+    if not parts:
         return None
-    rot = Rotation.from_euler("z", yaw)
+
+    vertices = np.vstack([v for v, _ in parts])
+    offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
+    faces = np.vstack([f + o for (_, f), o in zip(parts, offsets, strict=True)])
+    hull = HullResult(
+        vertices        = vertices,
+        faces           = faces,
+        volume          = float(volume),
+        centroid_offset = np.zeros(3),
+        name            = name,
+        parts           = parts if len(parts) > 1 else None,   # one plain box is convex
+        wall            = spec,
+        holes           = cut,
+    )
+    qx, qy, qz, qw = rot0.as_quat()
+    body = RigidBody(body_id=-1, name=name, position=Vector3(*centre0),
+                     orientation=Quaternion(qx, qy, qz, qw), markers=[])
+    return hull, body
+
+
+def _segment_box(a, b, thickness: float, base: float, height: float):
+    """(centre, yaw, size (length, thickness, height)) of one wall segment."""
+    (x0, y0), (x1, y1) = a, b
+    centre = np.array([(x0 + x1) / 2, (y0 + y1) / 2, base + height / 2])
+    return centre, float(np.arctan2(y1 - y0, x1 - x0)), np.array([_dist(a, b), thickness, height])
+
+
+def _box_pieces(centre, rot: Rotation, size, openings):
+    """
+    One box (local frame: centred, axes along its size) minus the openings of
+    the gates in it: convex (vertices, faces) pieces, the names of the gates
+    cut, and its volume.
+    """
     half = size / 2
     thin = int(np.argmin(size))                        # across the wall / slab
     i, j = [a for a in range(3) if a != thin]           # its face
-
     outer = np.array([(-half[i], -half[j]), (half[i], -half[j]),
                       (half[i], half[j]), (-half[i], half[j])])
     pieces, cut = [outer], []
@@ -185,29 +278,48 @@ def build_box(
             continue
         cut.append(op.name)
         pieces = [p for piece in pieces for p in _subtract(piece, hole)]
+    pieces = [p for p in pieces if _area(p) > _MIN_PIECE_AREA_M2]
+    return ([_prism(p, half[thin], thin, i, j) for p in pieces], cut,
+            sum(_area(p) for p in pieces) * size[thin])
 
-    parts = [_prism(p, half[thin], thin, i, j) for p in pieces
-             if _area(p) > _MIN_PIECE_AREA_M2]
-    if not parts:
-        return None
-    vertices = np.vstack([v for v, _ in parts])
-    offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
-    faces = np.vstack([f + o for (_, f), o in zip(parts, offsets, strict=True)])
-    hull = HullResult(
-        vertices        = vertices,
-        faces           = faces,
-        volume          = float(sum(_area(p) for p in pieces if _area(p) > _MIN_PIECE_AREA_M2)
-                                * size[thin]),
-        centroid_offset = np.zeros(3),
-        name            = name,
-        parts           = parts if cut else None,       # a plain box is convex
-        wall            = spec,
-        holes           = cut,
-    )
-    qx, qy, qz, qw = rot.as_quat()
-    body = RigidBody(body_id=-1, name=name, position=Vector3(*centre),
-                     orientation=Quaternion(qx, qy, qz, qw), markers=[])
-    return hull, body
+
+def _corner_wedges(spec: WallSpec, ceiling: float | None):
+    """
+    At each bend, the wedge that closes the outside of the corner: up to the
+    point where the outer faces meet (a mitred, square corner), or cut off
+    (bevelled) at sharp bends, where that point would stick out far. World
+    frame; with its volume (the gap it fills, not the overlap inside the bend).
+    """
+    segs = spec.segments()
+    if len(segs) < 2:
+        return []
+    pairs = list(pairwise(segs))
+    if spec.closed and len(segs) >= 3:
+        pairs.append((segs[-1], segs[0]))
+    h, half_t = spec.effective_height(ceiling), spec.thickness / 2
+    out = []
+    for (a, v), (_, b) in pairs:
+        d1 = np.subtract(v, a) / _dist(a, v)
+        d2 = np.subtract(b, v) / _dist(v, b)
+        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(cross) < 1e-3:
+            continue                                    # (almost) straight on: no gap
+        n1, n2 = np.array([-d1[1], d1[0]]), np.array([-d2[1], d2[0]])
+        outer = -np.sign(cross) * half_t                # the outside of the bend
+        v = np.asarray(v, dtype=float)
+        flat = [v, v + outer * n1, v + outer * n2]
+        cos = float(np.dot(n1, n2))
+        if 1 + cos >= _MITRE_MIN:                       # not too sharp: mitre
+            flat.append(v + outer * (n1 + n2) / (1 + cos))
+        flat = np.array(flat)
+        try:
+            area = float(ConvexHull(flat).volume)       # 2D: its area
+            pts = np.array([(x, y, z) for x, y in flat for z in (spec.base, spec.base + h)])
+            mesh = _extract_hull_mesh(pts, ConvexHull(pts))
+        except QhullError:
+            continue
+        out.append((mesh, area * h))
+    return out
 
 
 def _hole_in_box(op: Opening, centre, rot, half, thin, i, j) -> np.ndarray | None:
