@@ -62,19 +62,21 @@ from PyQt6.QtWidgets import (
 
 from ..adapters import gazebo
 from ..adapters import octomap as octomap_adapter
-from ..colours import VIRTUAL_WALL_COLOUR, default_colour
+from ..colours import VIRTUAL_WALL_COLOUR, default_colour, to_rgb
 from ..geometry.hull import (
     BOUNDARY_BODY_NAME,
     FrameSpec,
-    WallSpec,
     build_all_hulls,
     build_boundary,
     build_hull,
-    build_wall,
+    frame_is_horizontal,
 )
 from ..geometry.transform import convert_frame
+from ..geometry.virtual import Opening, SlabSpec, WallSpec, build_box, extend_to_ceiling
 from ..natnet.client import DEFAULT_SERVER_IP, MockNatNetConnection, NatNetConnection
 from ..natnet.types import Frame
+from ..planning import COLOURS as PLANNING_COLOURS
+from ..planning import LABELS, is_reserved, planning_points
 from ..reconstruct import (
     ANGLE_TOL_DEG,
     POSITION_TOL_M,
@@ -91,9 +93,10 @@ from .doc_viewer import GUIDES, DocViewer, open_guide
 from .export_dialog import ExportDialog, ExportOptions
 from .obstacle_table import ObstacleTable
 from .placement_table import STATUS_COLOURS, PlacementTable
+from .planning_panel import PlanningPanel
 from .shape_panel import ShapePanel
 from .viewport import Viewport3D
-from .wall_panel import WallPanel
+from .wall_panel import SlabPanel, WallPanel
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +175,16 @@ class MainWindow(QMainWindow):
         self._hulls  = {}          # name → HullResult
         self._skipped_bodies: list[str] = []   # streamed bodies with no hull
         self._frames: dict[str, FrameSpec] = {}   # obstacles built as frames (name → spec)
-        self._walls: dict[str, WallSpec] = {}     # virtual walls drawn in the tool
+        self._walls: dict[str, WallSpec | SlabSpec] = {}   # walls and slabs drawn in the tool
         self._wall_bodies: list = []              # their stand-in rigid bodies (poses)
+        self._to_ceiling: set[str] = set()        # solid obstacles extended to the ceiling
+        self._ceiling_from_user = False           # Ceiling edited (else: the cameras' height)
+        self._drawing: str | None = None          # "wall" while drawing one
+        # Start / goal for path planning: placed in the app (key → xyz), and
+        # the current ones (placed, else tracked) — planning.PlanningPoint
+        self._placed: dict[str, tuple] = {}
+        self._planning: dict = {}
+        self._placing: str | None = None          # "start" / "goal" while placing one
         self._colours: dict[str, str] = {}        # colours chosen in the app (name → #hex)
         self._selected_obstacle: str | None = None
         self._boundary = None      # BoundaryResult or None
@@ -221,6 +232,7 @@ class MainWindow(QMainWindow):
         self._viewport = Viewport3D(self)
         self._viewport.floor_segment_picked.connect(self._on_floor_segment)
         self._viewport.floor_pick_cancelled.connect(self._on_floor_pick_cancelled)
+        self._viewport.floor_point_picked.connect(self._on_floor_point)
         splitter.addWidget(self._viewport)
 
         sidebar = self._build_sidebar()
@@ -312,9 +324,10 @@ class MainWindow(QMainWindow):
         self._btn_wall.setCheckable(True)
         self._btn_wall.setToolTip(
             "Draw a virtual wall: click its start and end on the floor in the 3D view\n"
-            "(Shift: straight along x or y; Esc: cancel). For planners only:\n"
-            "simulators show it but do not collide with it.")
-        self._btn_wall.toggled.connect(self._on_wall_button)
+            "(Shift: straight along x or y; Esc: cancel). Solid for planners and\n"
+            "simulators; a gate in it cuts a hole. Make it flat (thicker than it is\n"
+            "tall, not to the ceiling) for a plate around a horizontal gate.")
+        self._btn_wall.toggled.connect(lambda on: self._on_draw_button("wall", on))
         obstacles = QWidget()
         obs_layout = QVBoxLayout(obstacles)
         obs_layout.setContentsMargins(0, 0, 0, 0)
@@ -329,12 +342,16 @@ class MainWindow(QMainWindow):
         self._colour_button.colour_changed.connect(self._on_colour_changed)
         self._shape_panel = ShapePanel(self)
         self._shape_panel.spec_changed.connect(self._on_shape_changed)
+        self._shape_panel.ceiling_changed.connect(self._on_to_ceiling)
         self._wall_panel = WallPanel(self)
-        self._wall_panel.spec_changed.connect(self._on_wall_changed)
-        self._wall_panel.delete_requested.connect(self._delete_selected_wall)
+        self._slab_panel = SlabPanel(self)
+        for panel in (self._wall_panel, self._slab_panel):
+            panel.spec_changed.connect(self._on_wall_changed)
+            panel.delete_requested.connect(self._delete_selected_wall)
         self._props_stack = QStackedWidget()
         self._props_stack.addWidget(self._shape_panel)
         self._props_stack.addWidget(self._wall_panel)
+        self._props_stack.addWidget(self._slab_panel)
         props = QWidget()
         props_layout = QVBoxLayout(props)
         props_layout.setContentsMargins(8, 0, 0, 0)
@@ -354,6 +371,15 @@ class MainWindow(QMainWindow):
         props.setVisible(False)
         self._shape_section = self._section("Properties", "properties", outer)
         layout.addWidget(self._shape_section)
+
+        # Start and goal for path planning (rigid bodies named Start / Goal,
+        # or placed by clicking on the floor)
+        self._planning_panel = PlanningPanel(self)
+        self._planning_panel.place_requested.connect(self._on_place_point)
+        self._planning_panel.clear_requested.connect(self._on_clear_point)
+        self._planning_panel.position_edited.connect(self._on_point_edited)
+        self._planning_section = self._section("Path planning", "planning", self._planning_panel)
+        layout.addWidget(self._planning_section)
 
         # Shown instead of Obstacles + Shape while reconstructing
         self._recon_group = self._build_reconstruct_group()
@@ -442,24 +468,28 @@ class MainWindow(QMainWindow):
         self._chk_show_boundary.toggled.connect(self._on_boundary_display_changed)
         layout.addWidget(self._chk_show_boundary)
 
-        # Wall extrusion
-        self._chk_walls = QCheckBox("Generate walls")
+        # Ceiling: the room's height — boundary walls, drawn walls "to
+        # ceiling" and obstacles "extended to ceiling" reach it
+        ceiling_row = QHBoxLayout()
+        ceiling_row.addWidget(QLabel("Ceiling:"))
+        self._ceiling_spin = QDoubleSpinBox()
+        self._ceiling_spin.setRange(0.5, 20.0)
+        self._ceiling_spin.setValue(3.0)
+        self._ceiling_spin.setSingleStep(0.1)
+        self._ceiling_spin.setDecimals(2)
+        self._ceiling_spin.setSuffix(" m")
+        self._ceiling_spin.setToolTip(
+            "Height of the room's ceiling. Starts at the corner cameras' height;\n"
+            "boundary walls, walls 'to ceiling' and obstacles 'extended to ceiling'\n"
+            "reach it.")
+        self._ceiling_spin.valueChanged.connect(self._on_ceiling_edited)
+        ceiling_row.addWidget(self._ceiling_spin, stretch=1)
+        layout.addLayout(ceiling_row)
+
+        # Wall extrusion (up to the ceiling)
+        self._chk_walls = QCheckBox("Generate walls (up to the ceiling)")
         self._chk_walls.toggled.connect(self._on_walls_toggled)
         layout.addWidget(self._chk_walls)
-
-        # Wall height
-        height_row = QHBoxLayout()
-        height_row.addSpacing(20)
-        height_row.addWidget(QLabel("Height (m):"))
-        self._wall_height_spin = QDoubleSpinBox()
-        self._wall_height_spin.setRange(0.5, 10.0)
-        self._wall_height_spin.setValue(3.0)
-        self._wall_height_spin.setSingleStep(0.1)
-        self._wall_height_spin.setDecimals(1)
-        self._wall_height_spin.setEnabled(False)
-        self._wall_height_spin.valueChanged.connect(lambda _v: self._rebuild_geometry())
-        height_row.addWidget(self._wall_height_spin)
-        layout.addLayout(height_row)
 
         # Wall direction
         direction_row = QHBoxLayout()
@@ -603,6 +633,9 @@ class MainWindow(QMainWindow):
         self._recon_group.setVisible(recon)
         # Shape needs markers: a live or mock scene, not a saved session
         self._shape_section.setVisible(not recon)
+        self._planning_section.setVisible(not recon)
+        self._planning_panel.show_points(self._planning,
+                                         editable=(live or mock) and not viewing and not recon)
         # (also when its frame could not be built, to switch it back to solid)
         sel = self._selected_obstacle
         editable = (sel in self._hulls or sel in self._frames or sel in self._skipped_bodies
@@ -662,6 +695,7 @@ class MainWindow(QMainWindow):
         self._hulls          = {}
         self._skipped_bodies = []
         self._selected_obstacle = None
+        self._planning       = {}
         self._boundary       = None
         self._session        = None
         self._obstacle_table.clear()
@@ -737,6 +771,8 @@ class MainWindow(QMainWindow):
         self._session = session
         self._hulls   = dict(session.hulls)
         self._fill_colours(self._hulls)
+        self._planning = dict(session.planning)
+        self._show_pins(self._planning)
         self._boundary = session.boundary
         self._obstacle_table.update_from_hulls(
             self._hulls, session.bodies, marker_counts=session.marker_counts,
@@ -830,6 +866,7 @@ class MainWindow(QMainWindow):
         self._placements    = {}
         self._recon_extra_hulls = {}
         self._viewport.set_targets(None)
+        self._viewport.set_pins({})
         self._placement_table.clear_rows()
 
     def _update_reconstruction(self):
@@ -849,11 +886,25 @@ class MainWindow(QMainWindow):
         self._viewport.update_poses(tracked)
         self._viewport.set_status_colours(
             {name: STATUS_COLOURS[p.state] for name, p in placements.items()})
+        self._show_recon_pins(bodies, placements)
         self._placement_table.show_placements(placements)
         self._recon_summary.setText(summary(placements))
         done = is_complete(placements)
         self._recon_summary.setStyleSheet(f"color: {'#27ae60' if done else '#c0392b'};")
         self._placements = placements
+
+    def _show_recon_pins(self, bodies: list, placements: dict):
+        """Start / goal while reconstructing: where they belong (dashed) and where they are."""
+        pins, guides = {}, []
+        live = planning_points(bodies)
+        for key, saved in self._recon_session.planning.items():
+            name = LABELS[key]
+            pins[f"{key}_target"] = (saved.position, to_rgb(PLANNING_COLOURS[key]), True)
+            p = placements.get(name)
+            if key in live and p is not None:
+                pins[key] = (live[key].position, STATUS_COLOURS[p.state], False)
+                guides.append((live[key].position, saved.position))
+        self._viewport.set_pins(pins, guides)
 
     def _add_extra_hulls(self, bodies: list, placements: dict):
         """
@@ -958,18 +1009,32 @@ class MainWindow(QMainWindow):
              if b.name.lower() == BOUNDARY_BODY_NAME),
             None,
         )
+        # Start / goal (rigid bodies named so) are points, not obstacles either
         obstacle_bodies = [
-            b for b in self._world_frame.rigid_bodies if b is not boundary_body
+            b for b in self._world_frame.rigid_bodies
+            if b is not boundary_body and not is_reserved(b.name)
         ]
+        self._planning = planning_points(self._world_frame.rigid_bodies, self._placed)
+        self._show_pins(self._planning)
 
         self._hulls = build_all_hulls(obstacle_bodies, self._frames)
         # Bodies that could not become obstacles (untracked, too few markers…)
         self._skipped_bodies = [b.name for b in obstacle_bodies if b.name not in self._hulls]
 
-        # Virtual walls drawn in the tool (not from Motive)
+        # Solid obstacles extended up to the ceiling
+        frame_bodies = {b.name: b for b in obstacle_bodies}
+        ceiling = self._ceiling_spin.value()
+        for name in self._to_ceiling:
+            if name in self._hulls and name in frame_bodies:
+                self._hulls[name] = extend_to_ceiling(self._hulls[name], frame_bodies[name], ceiling)
+
+        # Walls and slabs drawn in the tool (not from Motive), with holes where
+        # a gate (frame obstacle) stands in them
+        openings = [op for name, h in self._hulls.items() if h.frame is not None
+                    if (op := Opening.of(h, frame_bodies[name])) is not None]
         self._wall_bodies = []
         for name, spec in self._walls.items():
-            built = build_wall(name, spec)
+            built = build_box(name, spec, ceiling, openings)
             if built is not None:
                 self._hulls[name], body = built
                 self._wall_bodies.append(body)
@@ -977,7 +1042,7 @@ class MainWindow(QMainWindow):
 
         # Boundary
         wall_height = (
-            self._wall_height_spin.value()
+            self._ceiling_spin.value()
             if self._chk_walls.isChecked()
             else None
         )
@@ -990,6 +1055,18 @@ class MainWindow(QMainWindow):
             mode            = self._boundary_source.currentData(),
             boundary_body   = boundary_body,
         )
+        # The ceiling starts at the cameras' height (to the cm, as the field
+        # shows it), until it is edited. Compare the rounded value: comparing
+        # the raw height with the field would never match (endless rebuild).
+        cameras_height = round(self._boundary.room_height_z, 2) if self._boundary else 0.0
+        if (not self._ceiling_from_user and cameras_height > 0
+                and abs(cameras_height - self._ceiling_spin.value()) > 1e-6):
+            self._ceiling_spin.blockSignals(True)
+            self._ceiling_spin.setValue(cameras_height)
+            self._ceiling_spin.blockSignals(False)
+            if abs(self._ceiling_spin.value() - cameras_height) < 1e-6:   # took the value
+                self._rebuild_geometry()             # once more, with this ceiling
+                return
 
         # Update child widgets
         bodies = self._current_bodies()
@@ -1028,7 +1105,6 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(bool)
     def _on_walls_toggled(self, checked: bool):
-        self._wall_height_spin.setEnabled(checked)
         self._radio_outward.setEnabled(checked)
         self._radio_inward.setEnabled(checked)
         self._rebuild_geometry()
@@ -1054,12 +1130,23 @@ class MainWindow(QMainWindow):
         hull = self._hulls.get(name)
         if hull is not None and hull.colour:
             self._colour_button.set_colour(hull.colour)
-        if name in self._walls:
-            self._wall_panel.show_spec(self._walls[name])
-            self._props_stack.setCurrentWidget(self._wall_panel)
-        else:
-            self._shape_panel.show_spec(hull.frame if hull else self._frames.get(name))
-            self._props_stack.setCurrentWidget(self._shape_panel)
+        spec = self._walls.get(name) or (hull.wall if hull is not None else None)
+        if spec is not None:                                  # a drawn wall / slab
+            panel = self._slab_panel if isinstance(spec, SlabSpec) else self._wall_panel
+            panel.show_spec(spec, self._ceiling_spin.value())
+            panel.show_holes(hull.holes if hull is not None else [])
+            self._props_stack.setCurrentWidget(panel)
+            return
+        horizontal = False
+        if hull is not None and hull.opening is not None:
+            body = next((b for b in self._current_bodies() if b.name == name), None)
+            horizontal = body is not None and frame_is_horizontal(body, hull.opening[1])
+        self._shape_panel.show_spec(
+            hull.frame if hull else self._frames.get(name),
+            to_ceiling = name in self._to_ceiling or bool(hull and hull.to_ceiling),
+            horizontal = horizontal,
+        )
+        self._props_stack.setCurrentWidget(self._shape_panel)
 
     def _fill_colours(self, hulls: dict):
         """Give every obstacle its colour: chosen in the app, saved, or by order."""
@@ -1081,23 +1168,24 @@ class MainWindow(QMainWindow):
     # Virtual walls (drawn on the floor)
     # ------------------------------------------------------------------
 
-    @pyqtSlot(bool)
-    def _on_wall_button(self, on: bool):
+    def _on_draw_button(self, kind: str, on: bool):
+        """+ Wall: start (or stop) drawing one on the floor."""
         if on:
+            self._drawing = kind
             self._viewport.start_floor_pick()
             self._set_status("Draw a wall: click its start and end on the floor "
                              "(Shift: straight, Esc: cancel; drag still pans).")
-        elif self._viewport.picking:
-            self._viewport.cancel_floor_pick(notify=False)
+        elif self._drawing == kind:
+            self._drawing = None
+            if self._viewport.picking:
+                self._viewport.cancel_floor_pick(notify=False)
 
     def _on_floor_segment(self, start: tuple, end: tuple):
-        """Two floor clicks: add a virtual wall between them."""
+        """Two floor clicks: add the wall being drawn between them."""
         self._btn_wall.setChecked(False)
-        height = (self._boundary.room_height_z
-                  if self._boundary is not None and self._boundary.room_height_z > 0 else 2.0)
-        spec = WallSpec(start=tuple(start), end=tuple(end), height=round(height, 2))
+        spec = WallSpec(start=tuple(start), end=tuple(end))
         if spec.length < 0.01:
-            self._set_status("Wall not added: its start and end are the same point.")
+            self._set_status("No wall added: draw it longer.")
             return
         taken = set(self._hulls) | set(self._walls) | set(self._skipped_bodies)
         n = 1
@@ -1107,13 +1195,61 @@ class MainWindow(QMainWindow):
         self._walls[name] = spec
         self._selected_obstacle = name
         self._rebuild_geometry()
-        self._set_status(f"Added {name} ({spec.length:.2f} m) — adjust it under Properties.")
+        self._set_status(f"Added {name} — adjust it under Properties.")
+
+    def _on_to_ceiling(self, on: bool):
+        """Shape panel: extend the selected obstacle (solid or frame) up to the ceiling."""
+        sel = self._selected_obstacle
+        if sel is None:
+            return
+        (self._to_ceiling.add if on else self._to_ceiling.discard)(sel)
+        self._rebuild_geometry()
+
+    def _on_ceiling_edited(self, _value: float):
+        self._ceiling_from_user = True
+        self._rebuild_geometry()
+
+    # ------------------------------------------------------------------
+    # Start / goal for path planning
+    # ------------------------------------------------------------------
+
+    def _show_pins(self, points: dict):
+        self._viewport.set_pins({k: (p.position, to_rgb(PLANNING_COLOURS[k]), False)
+                                 for k, p in points.items()})
+
+    def _on_place_point(self, key: str):
+        """Path planning → Place: one click on the floor."""
+        self._btn_wall.setChecked(False)
+        self._placing = key
+        self._viewport.start_floor_pick(points=1)
+        self._set_status(f"Place the {LABELS[key].lower()}: click on the floor (Esc: cancel).")
+
+    def _on_floor_point(self, point: tuple):
+        key, self._placing = self._placing, None
+        if key is None:
+            return
+        z = self._placed.get(key, (0.0, 0.0, 0.0))[2]
+        self._placed[key] = (float(point[0]), float(point[1]), z)
+        self._rebuild_geometry()
+        self._set_status(f"{LABELS[key]} placed at ({point[0]:.2f}, {point[1]:.2f}) — "
+                         "adjust it under Path planning.")
+
+    def _on_clear_point(self, key: str):
+        if self._placed.pop(key, None) is not None:
+            self._rebuild_geometry()
+
+    def _on_point_edited(self, key: str, position: tuple):
+        if key in self._placed:
+            self._placed[key] = tuple(position)
+            self._rebuild_geometry()
 
     def _on_floor_pick_cancelled(self):
+        self._placing = None
+        self._drawing = None
         self._btn_wall.setChecked(False)
-        self._set_status("Wall drawing cancelled.")
+        self._set_status("Drawing cancelled.")
 
-    def _on_wall_changed(self, spec: WallSpec):
+    def _on_wall_changed(self, spec):
         sel = self._selected_obstacle
         if sel in self._walls:
             self._walls[sel] = spec
@@ -1161,6 +1297,9 @@ class MainWindow(QMainWindow):
         for d in (self._frames, self._walls, self._colours):
             if old_name in d:
                 d[new_name] = d.pop(old_name)
+        if old_name in self._to_ceiling:
+            self._to_ceiling.discard(old_name)
+            self._to_ceiling.add(new_name)
         if self._selected_obstacle == old_name:
             self._selected_obstacle = new_name
 
@@ -1207,6 +1346,7 @@ class MainWindow(QMainWindow):
         # Update poses in viewport without rebuilding hulls
         world = convert_frame(latest, z_up=self._radio_zup.isChecked())
         self._viewport.update_poses(world.rigid_bodies)
+        self._show_pins(planning_points(world.rigid_bodies, self._placed))
 
     # ------------------------------------------------------------------
     # Export
@@ -1262,13 +1402,15 @@ class MainWindow(QMainWindow):
                 hulls           = self._hulls,
                 boundary        = self._boundary,
                 rigid_bodies    = self._current_bodies(),
+                planning        = self._planning,
                 z_up            = self._radio_zup.isChecked(),
                 wall_height     = (
-                    self._wall_height_spin.value()
+                    self._ceiling_spin.value()
                     if self._chk_walls.isChecked() else None
                 ),
                 wall_extrude_in = self._radio_inward.isChecked(),
                 notes           = opts.notes,
+                ceiling         = self._ceiling_spin.value(),
             )
             session_dir = export_session(
                 session, opts.folder, name=opts.session_name(),

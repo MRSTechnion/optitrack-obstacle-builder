@@ -10,6 +10,7 @@ is applied at once (spec_changed).
 
 Signals:
     spec_changed(spec: FrameSpec | None) — None means Solid
+    ceiling_changed(on: bool)            — Solid: extend its top to the ceiling
 """
 
 from __future__ import annotations
@@ -31,7 +32,8 @@ from ..geometry.hull import FrameSpec
 
 class ShapePanel(QWidget):
 
-    spec_changed = pyqtSignal(object)    # FrameSpec | None
+    spec_changed    = pyqtSignal(object)    # FrameSpec | None
+    ceiling_changed = pyqtSignal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -54,6 +56,14 @@ class ShapePanel(QWidget):
         kind.addWidget(self._frame)
         kind.addStretch()
         form.addRow(kind)
+
+        self._to_ceiling = QCheckBox("Extend to ceiling")
+        self._to_ceiling.setToolTip(
+            "Raise it up to the ceiling (Room boundary → Ceiling), so planners\n"
+            "cannot pass over it. A gate keeps its opening: a standing gate is\n"
+            "closed above its top bar, a lying one gets a chimney up from its rim.")
+        self._to_ceiling.toggled.connect(self.ceiling_changed)
+        form.addRow(self._to_ceiling)
 
         default = FrameSpec()
         self._width = self._cm_spin(default.width, "Bar size in the frame's plane, outwards "
@@ -101,8 +111,16 @@ class ShapePanel(QWidget):
         spin.setToolTip(tip)
         return spin
 
-    def show_spec(self, spec: FrameSpec | None):
-        """Show an obstacle's shape (no spec_changed). Solid keeps the last frame values."""
+    def show_spec(self, spec: FrameSpec | None, to_ceiling: bool = False,
+                  horizontal: bool = False):
+        """
+        Show an obstacle's shape (no signals). Solid keeps the last frame
+        values. horizontal: a flat frame — it has no bottom to leave open.
+        """
+        self._horizontal = horizontal
+        self._to_ceiling.blockSignals(True)
+        self._to_ceiling.setChecked(to_ceiling)
+        self._to_ceiling.blockSignals(False)
         widgets = (self._solid, self._frame, *self._frame_widgets)
         for w in widgets:
             w.blockSignals(True)
@@ -133,6 +151,10 @@ class ShapePanel(QWidget):
         for w in self._frame_widgets:
             w.setEnabled(self._frame.isChecked())
         self._flip.setEnabled(self._frame.isChecked() and bool(self._markers_on.currentData()))
+        self._open.setEnabled(self._frame.isChecked() and not getattr(self, "_horizontal", False))
+        self._open.setToolTip("A horizontal frame has no bottom side" if
+                              getattr(self, "_horizontal", False) else
+                              "Leave out the lowest side, e.g. a gate whose legs stand on the floor")
 
     def _changed(self, *_):
         self._sync_enabled()

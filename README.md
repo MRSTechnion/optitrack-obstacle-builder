@@ -70,7 +70,8 @@ Before connecting, check these in Motive:
 
 - **Publish only the relevant rigid bodies.** In the Assets pane, enable
   streaming only for the rigid bodies that are obstacles for this session
-  (plus `boundary`, if you mark an interest area — see below). Every published rigid body with visible
+  (plus `boundary`, if you mark an interest area, and `Start` / `Goal` for
+  path planning — see below). Every other published rigid body with visible
   markers becomes an obstacle in the export.
 - **Empty rigid bodies are ignored.** A rigid body that is published but has no
   visible markers (e.g. a drone's asset while the drone is not in the volume)
@@ -92,6 +93,28 @@ Before connecting, check these in Motive:
 The rigid body names in Motive become the obstacle names and STL file names
 (they can be renamed in the tool before export).
 
+## Start and goal (path planning)
+
+Rigid bodies named **Start** and **Goal** in Motive (any case) are, like
+`boundary`, never obstacles: the tool keeps only their position, as the
+start and goal for path planning. Make each a small plate with 3 markers,
+defined as a rigid body. They appear in the 3D view as a pin — green for
+Start, red for Goal — and in the **Path planning** section of the sidebar,
+which says where each comes from:
+
+- **tracked** — the rigid body is streamed by Motive;
+- **placed** — press **Place** and click on the floor in the 3D view (no
+  markers needed); then edit its x, y, z. A placed point wins over a tracked
+  one; **Clear** removes it (the tracked one is used again);
+- **none** — neither.
+
+Position only (no heading): x and y matter most; z is saved too, and can
+be set for a placed point. They are saved in `scene.json` (`"planning"`)
+and exported as markers that never collide (Gazebo), sites (MuJoCo) and
+`PoseStamped` topics (ROS 2); the OMPL example uses them when `--start` /
+`--goal` are left out. Reconstruction guides tracked ones back into place
+like obstacles (by position).
+
 ## Gates and hoops (frame obstacles)
 
 An obstacle is normally **solid**: the space its markers enclose. For a gate,
@@ -108,6 +131,12 @@ outline, and the opening is empty space. Frames show a □ in the table.
 - **Open bottom:** leaves out the lowest side, e.g. a gate whose legs
   stand on the floor. Otherwise the outline is closed (a hoop, a window).
 
+A frame can face any way: a **horizontal gate** (lying flat, flown through
+upwards) is built the same way, with its markers in a horizontal plane;
+*Open bottom* does not apply to it. To make planners go through a gate
+rather than around it, draw a wall through it, or extend it to the ceiling
+(see *Virtual walls*).
+
 Place one marker at each corner of the **opening, on its inner edge**, all in
 about one plane; the outline must be convex (a rectangle, arch, hoop,
 trapezoid, not an L). Changes apply at once and show in the 3D view. The shape is saved in the
@@ -115,21 +144,44 @@ session and used by every export (each bar is a separate convex part, so
 MuJoCo, Gazebo and the collision layer keep the opening free). See
 `docs/marker_placement_guide.md`.
 
-## Virtual walls (keep-out areas for planners)
+## Virtual walls
 
-To make a path planner avoid an area without blocking it for real, draw a
-**virtual wall**: press **+ Wall** under the Obstacles table, then click the
-wall's start and end on the floor in the 3D view. Hold **Shift** to keep it
-straight along x or y; **Esc** cancels; dragging still pans the view. The
-wall is a box standing on the floor, as high as the room (or 2 m), 10 cm
-thick. Select it to fine-tune its ends, thickness, height and base under
-**Properties**, or to delete it. Walls show a ▦ in the table.
+Real walls inside the capture volume would block the cameras, so draw them
+instead. Virtual walls are **solid for everything** — planners and
+simulators — and only look see-through, to tell them from tracked
+obstacles.
 
-Virtual walls are saved in the session as `"type": "virtual"` and used by
-everything that plans: the collision checks, the OctoMap, and the ROS 2
-markers and MoveIt planning scene. Gazebo and MuJoCo show them see-through
-but **never collide** with them, since nothing is there in reality.
-Reconstruction draws them but does not check them (Motive cannot see them).
+Press **+ Wall** (under the Obstacles table), then click the wall's start
+and end on the floor in the 3D view. Hold **Shift** to keep it straight
+along x or y; **Esc** cancels; dragging still pans the view. A new wall is
+10 cm thick and reaches the ceiling. Select it to fine-tune its ends,
+thickness, height (or *To ceiling*) and base under **Properties**, or to
+delete it. Walls show a ▦ in the table.
+
+**A flat wall is a plate.** Untick *To ceiling* and make the wall thinner
+than it is thick — e.g. Height 5 cm, Thickness 2 m, Base 1.45 m — to get a
+horizontal plate, at any angle (it turns with the line you drew).
+
+**Gates cut holes.** When a gate (a frame obstacle) stands in a wall — or
+lies in a flat wall — the wall gets a hole the shape of the gate's opening,
+so a planner must go through the gate. Draw the wall across the corridor
+where the gate is: the hole follows the gate, and the wall ends where you
+drew it (other corridors stay open). Properties lists the gates that cut it.
+A gate counts as in it when its plane is roughly parallel to the wall's
+large faces (within 30°) and its centre is inside the wall.
+
+Walls are saved as `"type": "virtual"` and used by every export (collision
+checks, OctoMap, ROS 2 markers and MoveIt, Gazebo, MuJoCo). Reconstruction
+draws them but does not check them (Motive cannot see them).
+
+### Up to the ceiling
+
+Select an obstacle and tick **Extend to ceiling** under Properties, so
+planners cannot pass over it. A solid obstacle becomes a column up to the
+ceiling. A gate keeps its opening: a standing gate is closed above its top
+bar, and a lying hoop gets a chimney from its rim up to the ceiling (so the
+way through is up the chimney). With corridor walls up to its sides, a
+standing gate extended to the ceiling leaves only its opening free.
 
 ## Colours
 
@@ -152,8 +204,11 @@ Choose how it is built with *Room boundary → Source*:
 
 Other boundary options:
 
-- **Generate walls** — a thin wall panel on every floor edge, with the given
-  **Height**, extruded **Outward** (toward the physical walls, default) or
+- **Ceiling** — the room's height. It starts at the corner cameras' height
+  and can be changed; boundary walls, drawn walls *to ceiling* and obstacles
+  *extended to ceiling* reach it, and it is saved in `scene.json`.
+- **Generate walls** — a thin wall panel on every floor edge, up to the
+  ceiling, extruded **Outward** (toward the physical walls, default) or
   **Inward** (into the area). Changes apply immediately.
 - **Show boundary in preview** — display only. The boundary (and walls, if
   enabled) is always included in the export.
@@ -211,8 +266,9 @@ Or tick **Gazebo world** under *Also write* in the Export dialog to get it with 
 export. `world.sdf` is written into the session folder (mesh paths are relative, so
 the folder can be moved or shared). Every obstacle is a static model whose
 STL is used for both the look and the collisions; the boundary floor is
-drawn semi-transparent (not solid) and exported walls are solid. A ground
-plane and a light are added. No Gazebo plugins are set, so Gazebo uses its
+drawn semi-transparent (not solid) and exported walls are solid. The
+start and goal, if any, are a green and a red ball on a thin pole, seen but
+never collided with. A ground plane and a light are added. No Gazebo plugins are set, so Gazebo uses its
 defaults.
 
 **Add the obstacles to an existing world.** Simulators that need their own
@@ -271,8 +327,10 @@ python -m mujoco.viewer --mjcf=$HOME/scenes/session_20261112_103000/mujoco.xml
 Every obstacle (and exported wall) becomes a static body at its pose, with
 its hull as a collision mesh. The meshes are written into the XML itself,
 so the file works wherever it is loaded from. The scene also gets a floor
-plane and a light. To add the obstacles to an existing scene instead and
-keep its options, floor and look, pass `--base-scene FILE -o OUT.xml`.
+plane and a light. The start and goal, if any, are `site`s named `start`
+and `goal` (points that never collide). To add the obstacles to an existing
+scene instead and keep its options, floor and look, pass
+`--base-scene FILE -o OUT.xml`.
 
 *Example: Crazyflow.* Load it as the simulation scene, starting from
 Crazyflow's own `scene.xml`:
@@ -368,6 +426,7 @@ obstacle-builder-ros2 ~/scenes/session_20261112_103000 --live   # follow Motive
 | `/obstacle_builder/markers` | `visualization_msgs/MarkerArray` | obstacle hulls with their names, boundary walls, floor outline |
 | `/planning_scene` | `moveit_msgs/PlanningScene` (diff) | each obstacle and wall as a collision object (mesh), for MoveIt's `move_group` |
 | `/obstacle_builder/octomap` | `octomap_msgs/Octomap` | the session's `octomap.bt`, if it was written |
+| `/obstacle_builder/start`, `/obstacle_builder/goal` | `geometry_msgs/PoseStamped` | the start and goal for path planning, if the session has them (position; orientation is identity); `--live` follows tracked ones |
 
 Everything is in the frame given by `--frame-id` (default `map`), which
 must match the OptiTrack origin in your TF tree.

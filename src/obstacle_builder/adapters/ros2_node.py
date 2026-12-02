@@ -10,13 +10,15 @@ import logging
 from array import array
 
 import rclpy
-from geometry_msgs.msg import Point, Pose
+from geometry_msgs.msg import Point, Pose, PoseStamped
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
 
+from ..colours import to_rgb
 from ..geometry.transform import convert_frame
+from ..planning import COLOURS, LABELS
 from .ros2 import LivePoseTracker, SceneContent, SceneObject, read_octomap_file
 
 logger = logging.getLogger(__name__)
@@ -82,10 +84,17 @@ class ObstacleNode(Node):
             else:
                 self.get_logger().warning("octomap_msgs not installed: not publishing the OctoMap")
 
+        # Start / goal for path planning (latched)
+        self._point_pubs = {key: self.create_publisher(PoseStamped, f"~/{key}", LATCHED)
+                            for key in content.planning}
+        self._publish_points()
+
         self._tracker = None
         if client is not None:
-            self._tracker = LivePoseTracker(
-                {o.name: (o.position, o.orientation) for o in content.obstacles})
+            poses = {o.name: (o.position, o.orientation) for o in content.obstacles}
+            poses.update({LABELS[k]: (content.planning[k], (0.0, 0.0, 0.0, 1.0))
+                          for k in content.tracked_points})
+            self._tracker = LivePoseTracker(poses)
             self.create_timer(1.0 / rate_hz, self._follow_live_poses)
             if self._octomap_pub is not None:
                 self.get_logger().info("The OctoMap shows the saved poses; it is not updated live.")
@@ -93,6 +102,7 @@ class ObstacleNode(Node):
         self._markers_pub.publish(self.markers())
         self.get_logger().info(
             f"Publishing {len(content.obstacles)} obstacles, {len(content.walls)} walls"
+            f"{', ' + ' and '.join(content.planning) if content.planning else ''}"
             f"{', OctoMap' if self._octomap_pub else ''}"
             f"{', MoveIt scene' if self._scene_pub else ''} in frame '{frame_id}'"
             f"{' (live)' if client is not None else ''}"
@@ -131,6 +141,20 @@ class ObstacleNode(Node):
             m.color = ColorRGBA(r=w.color[0], g=w.color[1], b=w.color[2], a=w.color[3])
             arr.markers.append(m)
 
+        for i, (key, pos) in enumerate(self._content.planning.items()):
+            r, g, b = to_rgb(COLOURS[key])
+            m = self._header_marker("planning", i, Marker.SPHERE)
+            m.pose = _pose(pos, (0, 0, 0, 1))
+            m.scale.x = m.scale.y = m.scale.z = 0.16
+            m.color = ColorRGBA(r=r, g=g, b=b, a=1.0)
+            arr.markers.append(m)
+            label = self._header_marker("planning_names", i, Marker.TEXT_VIEW_FACING)
+            label.pose = _pose((pos[0], pos[1], pos[2] + 0.2), (0, 0, 0, 1))
+            label.scale.z = 0.12
+            label.color = ColorRGBA(r=1.0, g=1.0, b=1.0, a=1.0)
+            label.text = LABELS[key]
+            arr.markers.append(label)
+
         floor = self._content.floor_polygon
         if floor is not None and len(floor):
             m = self._header_marker("boundary", 0, Marker.LINE_STRIP)
@@ -162,6 +186,17 @@ class ObstacleNode(Node):
         scene.world.collision_objects = [self._collision_object(o) for o in objects]
         return scene
 
+    def point_msg(self, key: str) -> PoseStamped:
+        msg = PoseStamped()
+        msg.header.frame_id = self._frame_id
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose = _pose(self._content.planning[key], (0.0, 0.0, 0.0, 1.0))
+        return msg
+
+    def _publish_points(self, keys=None) -> None:
+        for key in (self._content.planning if keys is None else keys):
+            self._point_pubs[key].publish(self.point_msg(key))
+
     def _octomap_msg(self):
         tree_id, res, data = read_octomap_file(self._content.octomap_path)
         msg = Octomap()
@@ -188,6 +223,10 @@ class ObstacleNode(Node):
         for o in self._content.obstacles:
             if o.name in moved:
                 o.position, o.orientation = moved[o.name]
+        points = [k for k in self._content.tracked_points if LABELS[k] in moved]
+        for key in points:
+            self._content.planning[key] = tuple(moved[LABELS[key]][0])
+        self._publish_points(points)
         self._markers_pub.publish(self.markers())
         if self._scene_pub is not None:
             self._scene_pub.publish(self.planning_scene(

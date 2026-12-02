@@ -12,13 +12,17 @@ match the OptiTrack origin in your TF tree):
              wall as a MoveIt collision object (mesh). Only if moveit_msgs is
              installed; resent whenever a new subscriber (move_group) appears
   ~/octomap  octomap_msgs/Octomap — the session's octomap.bt, if present
+  ~/start, ~/goal  geometry_msgs/PoseStamped — the start and goal for path
+             planning, if the session has them (position; orientation is
+             identity). Also drawn in the markers.
 
-Markers and the OctoMap are latched (transient local): subscribers that start
-later still receive them.
+Markers, the OctoMap, start and goal are latched (transient local):
+subscribers that start later still receive them.
 
 With --live the node also connects to Motive (NatNet) and moves each obstacle
 to the live pose of the rigid body with the same name, so obstacles moved
-after export are followed. Shapes stay as exported. The OctoMap is not
+after export are followed — and the start and goal, if they were tracked
+(rigid bodies named Start / Goal). Shapes stay as exported. The OctoMap is not
 updated live: it shows the saved poses.
 
 This module has no ROS imports, so it is usable (and tested) without ROS;
@@ -30,7 +34,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -67,6 +71,8 @@ class SceneContent:
     walls:         list[SceneObject]
     floor_polygon: np.ndarray | None            # (K, 3), counter-clockwise
     octomap_path:  Path | None
+    planning:      dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    tracked_points: set[str] = field(default_factory=set)   # start / goal to follow live
 
 
 _WALL_RGBA = (0.70, 0.70, 0.75, 0.5)
@@ -99,7 +105,11 @@ def scene_content(session: LoadedSession | Path | str, *, walls: bool = True,
                 for i, (v, f) in enumerate(s.boundary.wall_meshes)
             ]
     bt = s.session_dir / "octomap.bt"
-    return SceneContent(obstacles, wall_objs, floor, bt if octomap and bt.exists() else None)
+    return SceneContent(
+        obstacles, wall_objs, floor, bt if octomap and bt.exists() else None,
+        planning       = {k: p.position for k, p in s.planning.items()},
+        tracked_points = {k for k, p in s.planning.items() if p.source == "tracked"},
+    )
 
 
 def read_octomap_file(path: Path | str) -> tuple[str, float, bytes]:
@@ -128,13 +138,15 @@ def read_octomap_file(path: Path | str) -> tuple[str, float, bytes]:
 class LivePoseTracker:
     """
     Follows obstacles in live frames: matches rigid bodies to obstacles by
-    name and reports the ones that moved by more than the tolerances since
-    they were last reported. Untracked bodies keep their last pose.
+    name (ignoring case) and reports the ones that moved by more than the
+    tolerances since they were last reported. Untracked bodies keep their
+    last pose.
     """
 
     def __init__(self, poses: dict[str, tuple[tuple, tuple]],
                  position_tol: float = POSITION_TOL_M, rotation_tol_deg: float = ROTATION_TOL_DEG):
         self.poses = dict(poses)              # name → (position, orientation)
+        self._names = {n.lower(): n for n in self.poses}
         self._pos_tol = position_tol
         self._rot_tol = np.radians(rotation_tol_deg)
 
@@ -142,15 +154,16 @@ class LivePoseTracker:
         """`world_frame` in the session frame (Z-up). Returns the moved obstacles."""
         moved = {}
         for body in world_frame.rigid_bodies:
-            if body.name not in self.poses or not body.tracking_valid:
+            name = self._names.get(body.name.lower())
+            if name is None or not body.tracking_valid:
                 continue
             pos, quat = body.position.as_tuple(), body.orientation.as_tuple()
-            old_pos, old_quat = self.poses[body.name]
+            old_pos, old_quat = self.poses[name]
             dp = np.linalg.norm(np.subtract(pos, old_pos))
             dr = (Rotation.from_quat(old_quat).inv() * Rotation.from_quat(quat)).magnitude()
             if dp > self._pos_tol or dr > self._rot_tol:
-                self.poses[body.name] = (pos, quat)
-                moved[body.name] = (pos, quat)
+                self.poses[name] = (pos, quat)
+                moved[name] = (pos, quat)
         return moved
 
 

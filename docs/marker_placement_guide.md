@@ -88,6 +88,15 @@ out on the wrong side).
    This name becomes the STL filename and the key in `scene.json`.
 5. Repeat for each obstacle.
 
+## Start and goal markers (optional)
+
+For path planning, mark the start and goal with a small plate each — 3
+markers in a triangle, a few centimetres apart — defined in Motive as a
+rigid body named **Start** or **Goal**. The tool uses only its position
+(the rigid body's pivot): put the pivot where the robot should start or
+end, e.g. at the plate's centre. For a drone, raise the plate on a stand to
+give the height, or set z in the app.
+
 ## Interest area markers (optional)
 
 To limit the boundary to part of the room (an "interest area") instead of

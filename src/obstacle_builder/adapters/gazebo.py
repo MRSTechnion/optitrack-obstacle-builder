@@ -48,6 +48,7 @@ from pathlib import Path
 from scipy.spatial.transform import Rotation
 
 from ..colours import PALETTE, default_colour, normalise, to_rgb
+from ..planning import COLOURS
 from ..scene.scene_writer import load_scene
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,7 @@ SDF_VERSION = "1.8"
 
 # Obstacle colours (RGB 0-1), cycled per model
 _PALETTE = [to_rgb(hexstr) for _, hexstr in PALETTE]   # by order, when no "color"
-_VIRTUAL_ALPHA = 0.35   # virtual walls: see-through, no collision
+_VIRTUAL_ALPHA = 0.35   # virtual walls/slabs: see-through (still solid)
 _BOUNDARY_RGBA = (0.30, 0.65, 1.00, 0.35)
 _WALL_RGBA     = (0.70, 0.70, 0.75, 1.00)
 _FLOOR_LIFT_M  = 0.001   # floor overlay just above the ground plane (no z-fighting)
@@ -153,12 +154,16 @@ def build_world_xml(
         name = _unique(_sdf_name(model["name"]), used)
         xyz, rpy = _pose(model["position"], model["quaternion"])
         rgb = model_rgb(model, i)
-        virtual = model.get("type") == "virtual"      # a keep-out wall: seen, not solid
+        virtual = model.get("type") == "virtual"      # drawn in the tool: solid, see-through
         _add_static_mesh_model(
             world, name, xyz, rpy, uri(model["stl"]),
-            rgba=(*rgb, _VIRTUAL_ALPHA if virtual else 1.0), collision=not virtual,
+            rgba=(*rgb, _VIRTUAL_ALPHA if virtual else 1.0), collision=True,
             collision_uris=[uri(p) for p in model.get("parts", [])],
         )
+
+    for key, point in (scene.get("planning") or {}).items():
+        _add_point_marker(world, _unique(key, used), point["position"],
+                          to_rgb(COLOURS.get(key, "#FFFFFF")))
 
     rec = scene.get("boundary")
     if boundary and rec:
@@ -230,6 +235,27 @@ def _add_static_mesh_model(world, name, xyz, rpy, mesh_uri, *, rgba, collision,
     if rgba[3] < 1.0:
         ET.SubElement(vis, "transparency").text = _fmt(1.0 - rgba[3])
         ET.SubElement(vis, "cast_shadows").text = "false"
+
+
+def _add_point_marker(world, name, position, rgb):
+    """Start / goal: a ball on a thin pole down to the floor — seen, never collided with."""
+    x, y, z = position
+    model = ET.SubElement(world, "model", name=name)
+    ET.SubElement(model, "static").text = "true"
+    ET.SubElement(model, "pose").text = _fmt(x, y, 0, 0, 0, 0)
+    link = ET.SubElement(model, "link", name="link")
+    shapes = [("ball", (0, 0, z), "sphere", {"radius": "0.08"})]
+    if z > 0.1:
+        shapes.append(("pole", (0, 0, z / 2), "cylinder", {"radius": "0.01", "length": _fmt(z)}))
+    for vis_name, (px, py, pz), kind, dims in shapes:
+        vis = ET.SubElement(link, "visual", name=vis_name)
+        ET.SubElement(vis, "pose").text = _fmt(px, py, pz, 0, 0, 0)
+        geom = ET.SubElement(ET.SubElement(vis, "geometry"), kind)
+        for tag, text in dims.items():
+            ET.SubElement(geom, tag).text = text
+        mat = ET.SubElement(vis, "material")
+        ET.SubElement(mat, "ambient").text = _fmt(*rgb, 1.0)
+        ET.SubElement(mat, "diffuse").text = _fmt(*rgb, 1.0)
 
 
 def _mesh_geometry(parent, mesh_uri):

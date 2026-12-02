@@ -25,31 +25,33 @@ import logging
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 from stl import mesh as stl_mesh  # numpy-stl
 
+from .. import planning
 from ..colours import normalise
 from ..geometry.hull import (
     BoundaryResult,
     FrameSpec,
     HullResult,
-    WallSpec,
     _triangulate_polygon,
     export_boundary_stl,
     export_hull_stl,
     export_part_stls,
 )
+from ..geometry.virtual import spec_from_dict
 from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
 
 logger = logging.getLogger(__name__)
 
 # scene.json schema version — bump when the format changes
-# 1.1: optional "shape" and "parts" per model (frame obstacles), and
-#      "type": "virtual" models (walls drawn in the tool)
+# 1.1: optional "shape" and "parts" per model (frame obstacles), "type":
+#      "virtual" models (walls and slabs drawn in the tool), "holes",
+#      "to_ceiling", "ceiling_m", and "planning" (start / goal)
 _SCHEMA_VERSION = "1.1"
 
 
@@ -69,6 +71,8 @@ class Session:
     wall_height  : wall extrusion height in metres, or None
     wall_extrude_in : True = inward, False = outward
     notes        : optional free-text notes stored in scene.json
+    ceiling      : the room's ceiling height (m), or None
+    planning     : start / goal for path planning (planning.PlanningPoint), or {}
     """
     hulls:           dict[str, HullResult]
     boundary:        BoundaryResult | None
@@ -77,6 +81,8 @@ class Session:
     wall_height:     float | None = None
     wall_extrude_in: bool = False
     notes:           str = ""
+    ceiling:         float | None = None
+    planning:        dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +175,11 @@ def _write_session(session: Session, session_dir: Path) -> None:
             record["shape"] = {k: (round(v, 6) if isinstance(v, float) else v)
                                for k, v in hull.frame.to_dict().items()}
         if hull.wall is not None:
-            record["shape"] = hull.wall.to_dict()
+            record["shape"] = hull.wall.to_dict(session.ceiling)
+        if hull.holes:
+            record["holes"] = list(hull.holes)
+        if hull.to_ceiling:
+            record["to_ceiling"] = True
         if hull.colour:
             record["color"] = hull.colour
         if hull.parts:
@@ -229,6 +239,8 @@ def _write_session(session: Session, session_dir: Path) -> None:
         "units":      "metres",
         "created":    datetime.now().isoformat(timespec="seconds"),
         "notes":      session.notes,
+        "ceiling_m":  None if session.ceiling is None else round(session.ceiling, 6),
+        "planning":   planning.to_scene(session.planning) or None,
         "models":     stl_records,
         "boundary":   boundary_record,
     }
@@ -266,6 +278,8 @@ def build_session(
     wall_height:     float | None = None,
     wall_extrude_in: bool = False,
     notes:           str = "",
+    ceiling:         float | None = None,
+    planning:        dict | None = None,
 ) -> Session:
     """
     Construct a Session from the geometry pipeline outputs.
@@ -280,6 +294,8 @@ def build_session(
     wall_height     : wall extrusion height in metres, or None
     wall_extrude_in : wall extrusion direction
     notes           : optional user notes
+    ceiling         : ceiling height (m) — walls and obstacles may reach it
+    planning        : start / goal (planning.planning_points), or None
     """
     return Session(
         hulls           = hulls,
@@ -289,6 +305,8 @@ def build_session(
         wall_height     = wall_height,
         wall_extrude_in = wall_extrude_in,
         notes           = notes,
+        ceiling         = ceiling,
+        planning        = dict(planning or {}),
     )
 
 
@@ -404,6 +422,7 @@ class LoadedSession:
     bodies        : RigidBody per model, carrying only its world pose
     marker_counts : name → marker count recorded at export
     boundary      : BoundaryResult rebuilt from the boundary record, or None
+    planning      : start / goal saved with it (planning.PlanningPoint), may be empty
     """
     session_dir:   Path
     scene:         dict
@@ -411,6 +430,7 @@ class LoadedSession:
     bodies:        list[RigidBody]
     marker_counts: dict[str, int]
     boundary:      BoundaryResult | None
+    planning:      dict = field(default_factory=dict)
 
 
 def load_session(path: Path) -> LoadedSession:
@@ -439,7 +459,9 @@ def load_session(path: Path) -> LoadedSession:
             name            = name,
             parts           = [_read_stl(session_dir / p) for p in model.get("parts", [])] or None,
             frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
-            wall            = WallSpec.from_dict(shape) if shape.get("type") == "wall" else None,
+            wall            = spec_from_dict(shape),
+            holes           = list(model.get("holes", [])),
+            to_ceiling      = bool(model.get("to_ceiling", False)),
             colour          = normalise(model.get("color", "")),
         )
         bodies.append(RigidBody(
@@ -464,6 +486,7 @@ def load_session(path: Path) -> LoadedSession:
         bodies        = bodies,
         marker_counts = marker_counts,
         boundary      = boundary,
+        planning      = planning.from_scene(scene),
     )
 
 

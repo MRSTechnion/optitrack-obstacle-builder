@@ -93,20 +93,48 @@ files need no change.
 Every model has a `color` (`"#RRGGBB"`), chosen in the tool or given by the
 palette. Use it to draw the obstacle; readers that do not care can ignore it.
 
-A model with `"type": "virtual"` is a wall drawn in the tool, not a real
-object: a keep-out area for planners. Treat it as solid when planning
-(collision checks, occupancy maps, MoveIt), but not in physics simulators
-(the obstacle-builder Gazebo and MuJoCo exports show it see-through, with
-no collision). It has no markers (`marker_count` 0) and its `shape` says how
-it was drawn, in the world frame:
+A model with `"type": "virtual"` is a wall drawn in the tool, not
+tracked by Motive (real walls would block the cameras). Treat it as solid
+everywhere — planning and physics; the obstacle-builder exports draw it
+see-through to tell it apart. It has no markers (`marker_count` 0) and its
+`shape` says how it was drawn, in the world frame:
 
 ```json
 "shape": {"type": "wall", "start": [1.0, 0.0], "end": [1.0, 2.0],
-          "thickness": 0.1, "height": 3.1, "base": 0.0}
+          "thickness": 0.1, "height": 3.1, "base": 0.0, "to_ceiling": true}
+"shape": {"type": "slab", "corner_a": [0.5, -1.5], "corner_b": [3.5, 1.5],
+          "base": 1.475, "thickness": 0.05}
 ```
 
-`start` and `end` are the (x, y) ends of its centre line; the box stands from
-`base` up to `base + height`. Its STL and pose are written like any model.
+A wall's `start` and `end` are the (x, y) ends of its centre line; it stands
+from `base` up to `base + height` (`to_ceiling`: it was drawn to reach the
+ceiling; `height` is then the height it got). A `slab` (from earlier versions
+of the tool) is the rectangle with corners `corner_a`, `corner_b`, from
+`base` up `thickness`.
+
+`holes` lists the gates whose openings were cut out of it; it then has
+`parts` (its convex pieces), like a frame. Its STL and pose are written like
+any model.
+
+## Start and goal (`planning`)
+
+```json
+"planning": {"start": {"position": [-2.2, -1.4, 0.02], "source": "tracked"},
+             "goal":  {"position": [ 2.3,  1.3, 1.2],  "source": "placed"}}
+```
+
+The start and goal for path planning, world frame, metres; either may be
+missing, and `planning` is `null` when there are none. `source` is
+`tracked` (a rigid body named Start / Goal in Motive) or `placed` (clicked
+in the tool). Position only: x and y matter most; use your own height if z
+does not suit your robot. They are not models: no STL, never obstacles.
+
+## Ceiling (`ceiling_m`, `to_ceiling`)
+
+`ceiling_m` (top level) is the room's ceiling height in metres, or `null`. A
+model with `"to_ceiling": true` is a solid obstacle whose top was raised to
+the ceiling when it was exported (its STL includes the raised part; for a
+frame, each bar not below its opening is raised, so the opening stays free).
 
 ## The `boundary` object
 

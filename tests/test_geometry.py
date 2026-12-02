@@ -191,10 +191,11 @@ class TestTransform:
 class TestHull:
 
     def test_hulls_built_for_all_bodies(self, world_frame, hulls):
-        """Every obstacle body in the fixture produces a hull."""
+        """Every obstacle body in the fixture produces a hull (not boundary / start / goal)."""
+        from obstacle_builder.planning import is_reserved
         body_names = {
             b.name for b in world_frame.rigid_bodies
-            if b.name.lower() != "boundary"
+            if not is_reserved(b.name)
         }
         assert set(hulls.keys()) == body_names
 

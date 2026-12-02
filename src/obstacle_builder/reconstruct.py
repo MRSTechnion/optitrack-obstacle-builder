@@ -11,6 +11,9 @@ name, and each one is:
     extra      — tracked live, but not in the session (e.g. an obstacle
                  added since): it should not be there
 
+The start and goal for path planning (planning.py), when they were tracked
+at export, are targets too — by position only (they are points).
+
 Distances are measured at the centre of the obstacle's hull, not at the
 rigid body's pivot, so "move 12 cm" is about the object itself. The saved
 hull is used for both poses: the obstacle's rigid body in Motive must be
@@ -28,8 +31,8 @@ from enum import Enum
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .geometry.hull import BOUNDARY_BODY_NAME
 from .natnet.types import RigidBody
+from .planning import LABELS, POINTS, is_reserved
 from .scene.scene_writer import LoadedSession
 
 POSITION_TOL_M = 0.02     # default: 2 cm
@@ -50,6 +53,7 @@ class Target:
     position:    tuple[float, float, float]
     orientation: tuple[float, float, float, float]      # qx, qy, qz, qw
     centre:      np.ndarray                              # hull centre, body frame
+    position_only: bool = False                         # a point (start / goal): no angle
 
     def centre_world(self, position=None, orientation=None) -> np.ndarray:
         """The hull centre in the world, at the saved pose or the given one."""
@@ -76,7 +80,7 @@ def targets_from_session(session: LoadedSession) -> dict[str, Target]:
     One Target per tracked obstacle of a saved session. Virtual walls (drawn
     in the tool, not tracked) are left out: there is nothing to put back.
     """
-    return {
+    targets = {
         body.name: Target(
             name        = body.name,
             position    = body.position.as_tuple(),
@@ -86,6 +90,12 @@ def targets_from_session(session: LoadedSession) -> dict[str, Target]:
         for body in session.bodies
         if not session.hulls[body.name].virtual
     }
+    for key, point in getattr(session, "planning", {}).items():
+        if point.source == "tracked":                   # a placed one has nothing to put back
+            name = LABELS[key]
+            targets[name] = Target(name, tuple(point.position), (0.0, 0.0, 0.0, 1.0),
+                                   np.zeros(3), position_only=True)
+    return targets
 
 
 def check_placement(
@@ -97,10 +107,14 @@ def check_placement(
     """
     Compare live rigid bodies (world frame, Z-up) with the targets.
     Returns a Placement for every target, in the targets' order, then one
-    (EXTRA) for every tracked live body that is not a target. The boundary
-    rigid body is never an obstacle and is left out.
+    (EXTRA) for every tracked live body that is not a target. Reserved
+    bodies (boundary, and start / goal when not targets) are left out.
     """
     live = {b.name: b for b in bodies}
+    for b in bodies:                                    # "start" / "START" → "Start"
+        key = b.name.strip().lower()
+        if key in POINTS:
+            live[LABELS[key]] = b
     out = {}
     for name, t in targets.items():
         body = live.get(name)
@@ -109,13 +123,17 @@ def check_placement(
             continue
         pos, quat = body.position.as_tuple(), body.orientation.as_tuple()
         move = t.centre_world() - t.centre_world(pos, quat)
-        turn = Rotation.from_quat(quat).inv() * Rotation.from_quat(t.orientation)
-        angle = float(np.degrees(turn.magnitude()))
+        if t.position_only:
+            move = np.asarray(t.position) - np.asarray(pos)
+            angle = 0.0
+        else:
+            turn = Rotation.from_quat(quat).inv() * Rotation.from_quat(t.orientation)
+            angle = float(np.degrees(turn.magnitude()))
         ok = np.linalg.norm(move) <= position_tol and angle <= angle_tol
         out[name] = Placement(name, State.PLACED if ok else State.MISPLACED, move, angle)
     for b in bodies:
         if (b.name not in targets and b.tracking_valid
-                and b.name.lower() != BOUNDARY_BODY_NAME):
+                and not is_reserved(b.name)):
             out[b.name] = Placement(b.name, State.EXTRA)
     return out
 

@@ -20,14 +20,15 @@ Room boundary pipeline:
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
+from scipy.spatial.transform import Rotation
 from stl import mesh as stl_mesh  # numpy-stl
 
-from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
+from ..natnet.types import CameraInfo, RigidBody
 from .transform import markers_to_local_frame
 
 logger = logging.getLogger(__name__)
@@ -80,75 +81,6 @@ class FrameSpec:
 
 
 @dataclass
-class WallSpec:
-    """
-    A virtual wall drawn in the tool: a box standing on the floor between
-    two points, to keep planners out of an area without blocking it for
-    real. World frame (Z-up), metres.
-
-    start, end : (x, y) of the wall's centre line ends
-    thickness  : across the wall
-    height     : from its base up
-    base       : height of its bottom above the floor
-    """
-    start:     tuple[float, float]
-    end:       tuple[float, float]
-    thickness: float = 0.10
-    height:    float = 2.0
-    base:      float = 0.0
-
-    @property
-    def length(self) -> float:
-        return float(np.hypot(self.end[0] - self.start[0], self.end[1] - self.start[1]))
-
-    def pose(self) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
-        """(position, quaternion [x, y, z, w]): the box's centre, turned about Z."""
-        (x0, y0), (x1, y1) = self.start, self.end
-        yaw = np.arctan2(y1 - y0, x1 - x0)
-        centre = ((x0 + x1) / 2, (y0 + y1) / 2, self.base + self.height / 2)
-        return centre, (0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2)))
-
-    def to_dict(self) -> dict:
-        return {"type": "wall", "start": [round(v, 6) for v in self.start],
-                "end": [round(v, 6) for v in self.end], "thickness": round(self.thickness, 6),
-                "height": round(self.height, 6), "base": round(self.base, 6)}
-
-    @classmethod
-    def from_dict(cls, d: dict) -> WallSpec:
-        return cls(start=tuple(d["start"]), end=tuple(d["end"]),
-                   thickness=d.get("thickness", 0.10), height=d.get("height", 2.0),
-                   base=d.get("base", 0.0))
-
-
-# Walls shorter than this are not built (e.g. two clicks on the same spot)
-MIN_WALL_LENGTH_M = 0.01
-
-
-def build_wall(name: str, spec: WallSpec) -> tuple[HullResult, RigidBody] | None:
-    """
-    A virtual wall's box (body frame: centred, length along x) and the
-    stand-in rigid body that carries its pose. None if it is too short.
-    """
-    if spec.length < MIN_WALL_LENGTH_M or spec.thickness <= 0 or spec.height <= 0:
-        return None
-    hx, hy, hz = spec.length / 2, spec.thickness / 2, spec.height / 2
-    box = np.array([(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)])
-    vertices, faces = _extract_hull_mesh(box, ConvexHull(box))
-    hull = HullResult(
-        vertices        = vertices,
-        faces           = faces,
-        volume          = float(8 * hx * hy * hz),
-        centroid_offset = np.zeros(3),
-        name            = name,
-        wall            = spec,
-    )
-    (px, py, pz), (qx, qy, qz, qw) = spec.pose()
-    body = RigidBody(body_id=-1, name=name, position=Vector3(px, py, pz),
-                     orientation=Quaternion(qx, qy, qz, qw), markers=[])
-    return hull, body
-
-
-@dataclass
 class HullResult:
     """
     The reconstructed geometry for one rigid body.
@@ -166,8 +98,13 @@ class HullResult:
                convex (a frame: one per bar); None when the hull itself is.
                vertices/faces are then all the pieces together.
     frame    : the FrameSpec it was built with, or None (a solid hull)
-    wall     : the WallSpec of a drawn virtual wall, or None (from markers)
+    wall     : the WallSpec / SlabSpec of a drawn virtual box (geometry.virtual),
+               or None (built from markers)
     colour   : "#RRGGBB" chosen for it, or None (palette by order)
+    opening  : a frame's opening — its corners (k, 3) in the body frame, in
+               order around it — and its plane's normal (body frame)
+    holes    : names of the gates whose openings were cut out of a drawn box
+    to_ceiling : a solid obstacle extended up to the ceiling
     """
     vertices:        np.ndarray
     faces:           np.ndarray
@@ -176,8 +113,11 @@ class HullResult:
     name:            str
     parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
     frame:           FrameSpec | None = None
-    wall:            WallSpec | None = None
+    wall:            object | None = None          # WallSpec | SlabSpec
     colour:          str | None = None
+    opening:         tuple[np.ndarray, np.ndarray] | None = None
+    holes:           list[str] = field(default_factory=list)
+    to_ceiling:      bool = False
 
     @property
     def virtual(self) -> bool:
@@ -233,6 +173,10 @@ BOUNDARY_MODES = ("corners", "all", "rigid_body")
 # Name of the rigid body that marks an interest area ("rigid_body" mode).
 # Matched case-insensitively; never treated as an obstacle.
 BOUNDARY_BODY_NAME = "boundary"
+
+# Rigid bodies with these names (any case) are never obstacles: the boundary,
+# and the start and goal for path planning (see planning.py)
+_RESERVED = frozenset({BOUNDARY_BODY_NAME, "start", "goal"})
 
 
 # ---------------------------------------------------------------------------
@@ -329,12 +273,15 @@ def build_all_hulls(
     """
     Build hulls for a list of rigid bodies.
     Returns a dict mapping body name → HullResult.
-    Bodies named in `frames` are built as frames (build_frame).
+    Bodies named in `frames` are built as frames (build_frame). Reserved
+    names (boundary, start, goal) are skipped.
     Bodies that fail hull computation are skipped (with a warning logged).
     """
     frames = frames or {}
     results = {}
     for body in bodies:
+        if body.name.strip().lower() in _RESERVED:
+            continue                     # boundary / start / goal: never obstacles
         spec = frames.get(body.name)
         result = build_frame(body, spec) if spec else build_hull(body)
         if result is not None:
@@ -348,6 +295,16 @@ def build_all_hulls(
 
 # A frame's markers further than this from their common plane get a warning
 _FRAME_PLANE_TOL_M = 0.03
+
+
+# A frame whose plane is within this angle of the floor is horizontal
+_HORIZONTAL_FRAME_DEG = 30.0
+
+
+def frame_is_horizontal(body: RigidBody, normal_body: np.ndarray) -> bool:
+    """True if a frame lies roughly flat (its normal near world Z)."""
+    n = Rotation.from_quat(body.orientation.as_tuple()).apply(normal_body)
+    return abs(n[2]) > np.cos(np.radians(_HORIZONTAL_FRAME_DEG))
 
 
 def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
@@ -411,10 +368,14 @@ def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
 
     k = len(order)
     sides = [(i, (i + 1) % k) for i in range(k)]
-    if spec.open_bottom:
+    open_bottom = spec.open_bottom and not frame_is_horizontal(body, n)
+    if spec.open_bottom and not open_bottom:
+        logger.warning(f"'{body.name}': a horizontal frame has no bottom side — "
+                       "'open bottom' is ignored.")
+    if open_bottom:
         lowest = min(sides, key=lambda e: world_z[order[e[0]]] + world_z[order[e[1]]])
         sides.remove(lowest)
-    free_ends = set(lowest) if spec.open_bottom else set()
+    free_ends = set(lowest) if open_bottom else set()
 
     # Depth along n: centred on the markers, or from them to one side
     if spec.on_edge:
@@ -461,6 +422,7 @@ def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
         name            = body.name,
         parts           = parts,
         frame           = spec,
+        opening         = (corners, n),
     )
 
 

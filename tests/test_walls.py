@@ -1,4 +1,7 @@
-"""Virtual walls drawn in the tool, object colours, and floor picking."""
+"""Virtual walls drawn in the tool, object colours, and floor picking.
+
+(Slabs, holes and the ceiling: test_virtual.py.)
+"""
 
 from __future__ import annotations
 
@@ -12,29 +15,30 @@ from scipy.spatial.transform import Rotation
 from obstacle_builder.adapters import gazebo
 from obstacle_builder.collision import CollisionWorld, Sphere
 from obstacle_builder.colours import PALETTE, default_colour, normalise, to_rgb
-from obstacle_builder.geometry.hull import WallSpec, build_wall
+from obstacle_builder.geometry.virtual import WallSpec, build_box
 from obstacle_builder.gui.viewport import _FOV_Y_DEG, floor_point
 from obstacle_builder.reconstruct import targets_from_session
 from obstacle_builder.scene.scene_writer import build_session, export_session, load_session
 
-_SPEC = WallSpec(start=(1.0, 0.0), end=(1.0, 2.0), thickness=0.2, height=1.5, base=0.1)
+_SPEC = WallSpec(start=(1.0, 0.0), end=(1.0, 2.0), thickness=0.2, height=1.5, base=0.1,
+                 to_ceiling=False)
 
 
 def _wall_session(tmp_path, colour="#123456"):
-    hull, body = build_wall("wall_1", _SPEC)
+    hull, body = build_box("wall_1", _SPEC)
     hull.colour = colour
     return export_session(build_session({"wall_1": hull}, None, [body]), tmp_path)
 
 
 def test_wall_box_and_pose():
-    hull, body = build_wall("wall_1", _SPEC)
+    hull, body = build_box("wall_1", _SPEC)
     assert hull.virtual and hull.wall == _SPEC
     assert hull.volume == pytest.approx(2.0 * 0.2 * 1.5)
     rot = Rotation.from_quat(body.orientation.as_tuple())
     world = rot.apply(hull.vertices) + body.position.as_tuple()
     np.testing.assert_allclose(world.min(axis=0), (0.9, 0.0, 0.1), atol=1e-9)
     np.testing.assert_allclose(world.max(axis=0), (1.1, 2.0, 1.6), atol=1e-9)
-    assert build_wall("w", WallSpec(start=(0, 0), end=(0, 0.001))) is None   # too short
+    assert build_box("w", WallSpec(start=(0, 0), end=(0, 0.001))) is None    # too short
 
 
 def test_wall_session_round_trip_and_consumers(tmp_path):
@@ -42,7 +46,8 @@ def test_wall_session_round_trip_and_consumers(tmp_path):
     model = json.loads((d / "scene.json").read_text())["models"][0]
     assert model["type"] == "virtual" and model["color"] == "#123456"
     assert model["shape"] == {"type": "wall", "start": [1.0, 0.0], "end": [1.0, 2.0],
-                              "thickness": 0.2, "height": 1.5, "base": 0.1}
+                              "thickness": 0.2, "height": 1.5, "base": 0.1,
+                              "to_ceiling": False}
     loaded = load_session(d)
     assert loaded.hulls["wall_1"].wall == _SPEC and loaded.hulls["wall_1"].colour == "#123456"
 
@@ -53,20 +58,21 @@ def test_wall_session_round_trip_and_consumers(tmp_path):
     # Reconstruction: nothing to put back
     assert targets_from_session(loaded) == {}
 
-    # Gazebo: seen, not solid, in its colour, see-through
+    # Gazebo: solid (it stands in for a real wall), in its colour, see-through
     link = ET.parse(gazebo.write_world(d)).getroot().find(".//model[@name='wall_1']/link")
-    assert link.find("collision") is None
+    assert link.find("collision") is not None
     assert link.find("visual/material/diffuse").text.startswith("0.0705882 0.203922 0.337255")
     assert float(link.find("visual/transparency").text) > 0.5
 
 
-def test_mujoco_wall_never_in_contact(tmp_path):
+def test_mujoco_wall_is_solid_and_see_through(tmp_path):
     mujoco = pytest.importorskip("mujoco")
     from obstacle_builder.adapters import mujoco as adapter
     model = mujoco.MjModel.from_xml_path(str(adapter.write_mjcf(_wall_session(tmp_path))))
     gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "wall_1")
-    assert model.geom_contype[gid] == 0 and model.geom_conaffinity[gid] == 0
+    assert model.geom_contype[gid] == 1 and model.geom_conaffinity[gid] == 1
     np.testing.assert_allclose(model.geom_rgba[gid][:3], to_rgb("#123456"), atol=1e-6)
+    assert model.geom_rgba[gid][3] < 0.5
 
 
 def test_colours():

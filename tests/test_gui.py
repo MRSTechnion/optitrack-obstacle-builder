@@ -460,7 +460,7 @@ def _draw_wall(win, start, end):
 
 def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
     from obstacle_builder.colours import VIRTUAL_WALL_COLOUR
-    from obstacle_builder.geometry.hull import WallSpec
+    from obstacle_builder.geometry.virtual import WallSpec
     win._act_mock.trigger()
     assert win._btn_wall.isEnabled()
     _draw_wall(win, (0.5, -1.0), (0.5, 1.0))
@@ -472,9 +472,10 @@ def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
     row = win._obstacle_table._name_to_row["wall_1"]
     assert win._obstacle_table.item(row, 0).text() == "▦"
     assert win._obstacle_table.item(row, 2).text() == "—"
-    assert win._viewport._poses["wall_1"][0] == pytest.approx((0.5, 0.0, 1.55))   # room 3.1 m
+    assert win._viewport._poses["wall_1"][0] == pytest.approx((0.5, 0.0, 1.55))   # to the 3.1 m ceiling
 
-    win._wall_panel._height.setValue(1.0)                          # fine-tune
+    win._wall_panel._to_ceiling.setChecked(False)                  # fine-tune
+    win._wall_panel._height.setValue(1.0)
     assert win._walls["wall_1"].height == pytest.approx(1.0)
     win._colour_button.picker._pick("#00ff00")
     assert win._hulls["wall_1"].colour == "#00FF00"
@@ -499,7 +500,7 @@ def test_draw_edit_colour_and_delete_a_wall(win, tmp_path):
     assert "wall_1" not in win._walls and "wall_1" not in win._hulls
 
     win.open_session(d)                                            # saved: shown, read-only
-    assert win._hulls["wall_1"].wall == WallSpec((0.5, -1.0), (0.5, 1.0), 0.1, 1.0, 0.0)
+    assert win._hulls["wall_1"].wall == WallSpec((0.5, -1.0), (0.5, 1.0), 0.1, 1.0, 0.0, False)
     assert not win._btn_wall.isEnabled()
 
 
@@ -525,3 +526,128 @@ def test_properties_hint_and_colour_popup(win):
     assert not button._popup.isVisible()                           # picking closes it
     assert win._hulls["ramp_a"].colour == "#8E44AD" and "#8E44AD" in button.text()
     assert win._obstacle_table.colour_for("ramp_a") == "#8E44AD"   # the row's colour
+
+
+# ---------------------------------------------------------------------------
+# Ceiling, slabs, holes, extend to ceiling
+# ---------------------------------------------------------------------------
+
+def test_ceiling_starts_at_the_cameras_and_drives_walls(win):
+    win._act_mock.trigger()
+    assert win._ceiling_spin.value() == pytest.approx(3.1)        # mock corner cameras
+    _draw_wall(win, (0.5, -1.0), (0.5, 1.0))
+    assert win._hulls["wall_1"].dimensions[2] == pytest.approx(3.1)
+    win._ceiling_spin.setValue(2.5)                                # edited: walls follow
+    assert win._hulls["wall_1"].dimensions[2] == pytest.approx(2.5)
+    win._chk_walls.setChecked(True)                                # boundary walls too
+    heights = [v[:, 2].max() for v, _ in win._boundary.wall_meshes]
+    assert heights and max(heights) == pytest.approx(2.5)
+    win._btn_refresh.setEnabled(True)
+    win._rebuild_geometry()                                        # stays as edited
+    assert win._ceiling_spin.value() == pytest.approx(2.5)
+
+
+def test_extend_obstacles_and_frames_to_the_ceiling(win):
+    from scipy.spatial.transform import Rotation
+    win._act_mock.trigger()
+    assert not hasattr(win, "_btn_slab")                           # walls do it (see test_virtual)
+
+    def top(name):
+        body = next(b for b in win._current_bodies() if b.name == name)
+        world = (Rotation.from_quat(body.orientation.as_tuple()).apply(win._hulls[name].vertices)
+                 + body.position.as_tuple())
+        return world[:, 2].max()
+
+    win._obstacle_table.select_by_name("pillar_1")
+    panel = win._shape_panel
+    panel._to_ceiling.setChecked(True)
+    assert win._hulls["pillar_1"].to_ceiling and "pillar_1" in win._to_ceiling
+    assert top("pillar_1") == pytest.approx(win._ceiling_spin.value())
+
+    win._obstacle_table.select_by_name("ramp_a")                   # a frame, too
+    panel._frame.setChecked(True)
+    assert panel._to_ceiling.isEnabled()
+    panel._to_ceiling.setChecked(True)
+    hull = win._hulls["ramp_a"]
+    assert hull.frame is not None and hull.to_ceiling and hull.parts
+    assert top("ramp_a") == pytest.approx(win._ceiling_spin.value())
+
+
+# ---------------------------------------------------------------------------
+# Start and goal for path planning
+# ---------------------------------------------------------------------------
+
+def test_start_goal_tracked_placed_and_exported(win, tmp_path):
+    from obstacle_builder.gui import viewport as vp
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    win._act_mock.trigger()
+    assert "Start" not in win._hulls and "Goal" not in win._hulls       # not obstacles
+    assert win._planning["start"].source == "tracked"
+    assert set(win._viewport._pins) == {"start", "goal"}
+    row = win._planning_panel._rows["start"]
+    assert row["status"].text() == "tracked" and not row["spins"][0].isEnabled()
+
+    real, vp.floor_point = vp.floor_point, lambda *a, **k: (1.0, -0.5)
+    try:
+        row["place"].click()                                          # one click on the floor
+        assert win._viewport.picking and win._viewport._pick_points == 1
+        from PyQt6.QtCore import QPoint
+        win._viewport._pick_click(QPoint(5, 5), straight=False)
+    finally:
+        vp.floor_point = real
+    assert win._planning["start"].position == (1.0, -0.5, 0.0)
+    assert row["status"].text() == "placed" and row["spins"][2].isEnabled()
+    row["spins"][2].setValue(0.3)                                     # its own height
+    assert win._planning["start"].position == (1.0, -0.5, pytest.approx(0.3))
+    assert win._viewport._pins["start"][0] == (1.0, -0.5, pytest.approx(0.3))
+
+    import json
+    d = win.export_to(ExportOptions(tmp_path, name="p", add_time=False))
+    saved = json.loads((d / "scene.json").read_text())["planning"]
+    assert saved["start"] == {"position": [1.0, -0.5, 0.3], "source": "placed"}
+    assert saved["goal"]["source"] == "tracked"
+
+    row["clear"].click()                                              # back to the tracked one
+    assert win._planning["start"].source == "tracked"
+
+    win.open_session(d)                                               # saved: shown, read-only
+    assert win._planning["start"].position == (1.0, -0.5, 0.3)
+    assert not row["place"].isEnabled()
+
+
+def test_reconstruct_shows_start_and_goal_pins(win, tmp_path):
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    from obstacle_builder.reconstruct import State
+    win._act_mock.trigger()
+    d = win.export_to(ExportOptions(tmp_path, name="r", add_time=False))
+    assert win.start_reconstruction(d)
+    assert win._placements["Start"].state is State.PLACED
+    assert win._placements["Goal"].state is State.PLACED
+    pins = win._viewport._pins
+    assert pins["start_target"][2] and not pins["start"][2]           # dashed target + live
+    assert win._recon_summary.text() == "All 5 in place"
+
+
+def test_ceiling_from_cameras_not_on_a_whole_cm(win, monkeypatch):
+    """Regression: cameras at 3.0634 m (field shows 3.06) must not rebuild endlessly."""
+    from obstacle_builder.geometry import hull as hull_mod
+    real = hull_mod.build_boundary
+
+    def boundary_at(*a, **k):
+        b = real(*a, **k)
+        if b is not None:
+            b.room_height_z = 3.0634
+        return b
+    from obstacle_builder.gui import main_window
+    monkeypatch.setattr(main_window, "build_boundary", boundary_at)
+    calls = []
+    original = win._rebuild_geometry
+    def counted():
+        calls.append(1)
+        return original()
+    monkeypatch.setattr(win, "_rebuild_geometry", counted)
+    win._act_mock.trigger()
+    assert win._ceiling_spin.value() == pytest.approx(3.06)
+    calls.clear()
+    win._boundary_source.setCurrentIndex(1)                        # another rebuild
+    assert len(calls) <= 2

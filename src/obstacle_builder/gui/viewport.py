@@ -8,7 +8,10 @@ Renders:
   - Selected obstacle highlighted with brighter colour and outline
   - Camera positions as small dots (optional)
   - Drawing walls (start_floor_pick): two clicks on the floor, with a
-    preview line; emits floor_segment_picked(start, end)
+    preview line; emits floor_segment_picked(start, end). With points=1
+    (placing a start / goal), one click: floor_point_picked(point)
+  - Pins (set_pins): the start and goal for path planning — a pole from
+    the floor to the point, a dot and a ring; dashed for a target
   - Reconstruction (set_targets): each obstacle's saved pose as a ghost
     (wireframe), the live obstacle in its status colour, and a line from
     the live obstacle to where it belongs
@@ -142,6 +145,7 @@ def _to_world(point, position, quaternion) -> tuple[float, float, float]:
 class Viewport3D(QOpenGLWidget):
 
     floor_segment_picked = pyqtSignal(tuple, tuple)   # (x, y) start, (x, y) end
+    floor_point_picked   = pyqtSignal(tuple)          # (x, y)
     floor_pick_cancelled = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -187,6 +191,11 @@ class Viewport3D(QOpenGLWidget):
 
         # Floor picking (drawing a wall): off, or waiting for 1st / 2nd click
         self._picking = False
+        self._pick_points = 2
+
+        # Pins: name → (position (x, y, z), rgb, ghost) — start / goal
+        self._pins: dict[str, tuple] = {}
+        self._pin_guides: list[tuple] = []        # (from, to) lines (reconstruction)
         self._pick_start: tuple[float, float] | None = None
         self._pick_hover: tuple[float, float] | None = None
 
@@ -260,9 +269,14 @@ class Viewport3D(QOpenGLWidget):
     # Floor picking (drawing a wall)
     # ------------------------------------------------------------------
 
-    def start_floor_pick(self):
-        """Wait for two clicks on the floor; then emit floor_segment_picked."""
+    def start_floor_pick(self, points: int = 2):
+        """
+        Wait for two clicks on the floor (a wall's ends, previewed as a line);
+        then emit floor_segment_picked. points=1: one click, then
+        floor_point_picked.
+        """
         self._picking = True
+        self._pick_points = points
         self._pick_start = self._pick_hover = None
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -303,6 +317,10 @@ class Viewport3D(QOpenGLWidget):
         point = self._floor_at(pos, straight)
         if point is None:
             return
+        if self._pick_points == 1:
+            self.cancel_floor_pick(notify=False)
+            self.floor_point_picked.emit(point)
+            return
         if self._pick_start is None:
             self._pick_start = point
             self.update()
@@ -322,12 +340,57 @@ class Viewport3D(QOpenGLWidget):
                 glVertex3f(p[0], p[1], 0.0)
         glEnd()
         if self._pick_start and self._pick_hover:
+            (x0, y0), (x1, y1) = self._pick_start, self._pick_hover
             glLineWidth(3.0)
             glBegin(GL_LINES)
-            glVertex3f(*self._pick_start, 0.0)
-            glVertex3f(*self._pick_hover, 0.0)
+            glVertex3f(x0, y0, 0.0)
+            glVertex3f(x1, y1, 0.0)
             glEnd()
         glEnable(GL_DEPTH_TEST)
+
+    def set_pins(self, pins: dict[str, tuple], guides: list[tuple] = ()):
+        """
+        Pins to draw: name → (position, rgb, ghost). ghost: dashed and hollow
+        (where a start / goal belongs, in reconstruction). guides: lines
+        (from, to) drawn over everything.
+        """
+        self._pins = dict(pins)
+        self._pin_guides = list(guides)
+        self.update()
+
+    def _draw_pins(self):
+        for position, rgb, ghost in self._pins.values():
+            x, y, z = position
+            glColor4f(*rgb, 0.9 if not ghost else 0.8)
+            if ghost:
+                glEnable(GL_LINE_STIPPLE)
+                glLineStipple(2, 0x0F0F)
+            glLineWidth(2.5)
+            glBegin(GL_LINES)                     # the pole
+            glVertex3f(x, y, 0.0)
+            glVertex3f(x, y, z)
+            glEnd()
+            glBegin(GL_LINE_LOOP)                 # a ring on the floor
+            for k in range(24):
+                a = 2 * math.pi * k / 24
+                glVertex3f(x + 0.15 * math.cos(a), y + 0.15 * math.sin(a), 0.002)
+            glEnd()
+            if ghost:
+                glDisable(GL_LINE_STIPPLE)
+            glPointSize(8.0 if ghost else 14.0)
+            glBegin(GL_POINTS)
+            glVertex3f(x, y, z)
+            glEnd()
+        if self._pin_guides:
+            glDisable(GL_DEPTH_TEST)
+            glLineWidth(2.5)
+            glColor4f(1.0, 1.0, 1.0, 0.9)
+            glBegin(GL_LINES)
+            for a, b in self._pin_guides:
+                glVertex3f(*a)
+                glVertex3f(*b)
+            glEnd()
+            glEnable(GL_DEPTH_TEST)
 
     def set_targets(self, targets: dict[str, tuple] | None):
         """
@@ -364,6 +427,8 @@ class Viewport3D(QOpenGLWidget):
         self._targets.clear()
         self._status_colours.clear()
         self._fixed_poses.clear()
+        self._pins.clear()
+        self._pin_guides.clear()
         self.update()
 
     # ------------------------------------------------------------------
@@ -420,6 +485,7 @@ class Viewport3D(QOpenGLWidget):
                 colour = self._status_colours.get(name) or self._colour(name)
                 self._draw_guide(hull, colour, self._poses[name], self._targets[name])
 
+        self._draw_pins()
         if self._picking:
             self._draw_pick_preview()
 

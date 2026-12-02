@@ -14,6 +14,7 @@ import pytest
 from obstacle_builder.geometry.hull import build_all_hulls, build_boundary
 from obstacle_builder.geometry.transform import convert_frame
 from obstacle_builder.natnet.client import MockNatNetConnection
+from obstacle_builder.planning import is_reserved
 from obstacle_builder.scene.scene_writer import build_session, export_session, load_session
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_scene.json"
@@ -44,6 +45,9 @@ def test_hulls_and_poses_round_trip(exported):
         assert loaded.hulls[name].volume == pytest.approx(hull.volume, abs=1e-6)
     poses = {b.name: b for b in loaded.bodies}
     for body in world.rigid_bodies:
+        if is_reserved(body.name):                    # start / goal: points, not models
+            assert body.name not in poses
+            continue
         np.testing.assert_allclose(poses[body.name].position.as_tuple(), body.position.as_tuple(), atol=1e-6)
         np.testing.assert_allclose(poses[body.name].orientation.as_tuple(), body.orientation.as_tuple(), atol=1e-6)
         assert loaded.marker_counts[body.name] == body.marker_count

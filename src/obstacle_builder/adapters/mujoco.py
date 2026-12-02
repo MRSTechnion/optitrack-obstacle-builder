@@ -35,6 +35,7 @@ from pathlib import Path
 import numpy as np
 
 from ..colours import to_rgb
+from ..planning import COLOURS
 from ..scene.scene_writer import load_session
 from .gazebo import _PALETTE, _VIRTUAL_ALPHA, _sdf_name, _unique
 
@@ -94,12 +95,15 @@ def write_mjcf(
         hull = loaded.hulls[body.name]
         if hull.colour:
             rgba = (*to_rgb(hull.colour), 1.0)
-        if hull.virtual:                          # a keep-out wall: seen, not solid
+        if hull.virtual:                          # drawn in the tool: solid, see-through
             rgba = (*rgba[:3], _VIRTUAL_ALPHA)
         parts = [verts for verts, _faces in hull.convex_parts]
         _add_static_body(asset, worldbody, used, body.name, parts,
-                         body.position.as_tuple(), body.orientation.as_tuple(), rgba,
-                         solid=not hull.virtual)
+                         body.position.as_tuple(), body.orientation.as_tuple(), rgba)
+
+    for key, point in loaded.planning.items():    # start / goal: sites, never in contact
+        ET.SubElement(worldbody, "site", name=_unique(key, used), type="sphere", size="0.06",
+                      pos=_fmt(*point.position), rgba=_fmt(*to_rgb(COLOURS[key]), 1.0))
 
     if walls and loaded.boundary is not None:
         for j, (verts, _faces) in enumerate(loaded.boundary.wall_meshes):
@@ -135,13 +139,11 @@ def _new_scene(name: str, *, floor: bool) -> ET.Element:
     return root
 
 
-def _add_static_body(asset, worldbody, used, name, parts, position, quat_xyzw, rgba,
-                     solid=True):
+def _add_static_body(asset, worldbody, used, name, parts, position, quat_xyzw, rgba):
     """
     One static body with a mesh geom per convex part. MuJoCo collides with
     the convex hull of each mesh, so a non-convex obstacle (a frame) must
     come as its convex pieces (its bars) to keep its opening empty.
-    solid=False: shown but never in contact (a virtual wall).
     """
     name = _unique(_sdf_name(name), used)
     qx, qy, qz, qw = quat_xyzw
@@ -154,11 +156,8 @@ def _add_static_body(asset, worldbody, used, name, parts, position, quat_xyzw, r
         ET.SubElement(asset, "mesh", name=mesh_name,
                       vertex=" ".join(f"{v:.6g}" for v in verts.ravel()))
         geom_name = name if len(parts) == 1 else _unique(f"{name}{suffix}", used)
-        geom = ET.SubElement(body, "geom", name=geom_name, type="mesh", mesh=mesh_name,
-                             rgba=_fmt(*rgba))
-        if not solid:
-            geom.set("contype", "0")
-            geom.set("conaffinity", "0")
+        ET.SubElement(body, "geom", name=geom_name, type="mesh", mesh=mesh_name,
+                      rgba=_fmt(*rgba))
 
 
 def _read_base_scene(path: Path) -> ET.Element:

@@ -19,6 +19,10 @@ Install OMPL first (Linux / macOS):  pip install -e ".[ompl]"
 
 SESSION is an exported session folder (or its scene.json). With
 --output path.json the waypoints are saved as JSON.
+
+--start and --goal may be left out when the session has a start and goal
+(rigid bodies named Start / Goal, or placed in the app): their position is
+used — x, y, z for the drone; x, y and heading 0 for the ground robot.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from ompl import util as ou
 from scipy.spatial.transform import Rotation
 
 from obstacle_builder.collision import Box, CollisionWorld, Sphere
+from obstacle_builder.scene.scene_writer import load_session
 
 # ---------------------------------------------------------------------------
 # Drone: sphere in 3D
@@ -162,10 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("session", type=Path)
     p.add_argument("--robot", choices=("drone", "ground"), default="drone")
-    p.add_argument("--start", type=float, nargs=3, required=True,
-                   metavar=("X", "Y", "Z_or_YAW"))
-    p.add_argument("--goal", type=float, nargs=3, required=True,
-                   metavar=("X", "Y", "Z_or_YAW"))
+    p.add_argument("--start", type=float, nargs=3, metavar=("X", "Y", "Z_or_YAW"),
+                   help="default: the session's start")
+    p.add_argument("--goal", type=float, nargs=3, metavar=("X", "Y", "Z_or_YAW"),
+                   help="default: the session's goal")
     p.add_argument("--radius", type=float, default=0.25, help="drone radius (m)")
     p.add_argument("--size", type=float, nargs=3, default=(0.7, 0.31, 0.4),
                    metavar=("L", "W", "H"), help="ground robot box (m)")
@@ -176,7 +181,16 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     ou.setLogLevel(ou.LogLevel.LOG_WARN)
-    world = CollisionWorld.from_session(args.session, floor=args.robot == "drone")
+    session = load_session(args.session)
+    for key in ("start", "goal"):
+        if getattr(args, key) is None:
+            point = session.planning.get(key)
+            if point is None:
+                p.error(f"--{key} is needed: the session has no {key}")
+            x, y, z = point.position
+            setattr(args, key, [x, y, z] if args.robot == "drone" else [x, y, 0.0])
+            print(f"{key}: {getattr(args, key)} (from the session)")
+    world = CollisionWorld.from_session(session, floor=args.robot == "drone")
     print(world)
     if args.robot == "drone":
         path = plan_drone(world, args.start, args.goal, args.radius, args.time, args.margin)
