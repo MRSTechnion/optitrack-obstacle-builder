@@ -45,6 +45,7 @@ from ..geometry.hull import (
     export_hull_stl,
     export_part_stls,
 )
+from ..geometry.primitive import primitive_from_dict
 from ..geometry.virtual import spec_from_dict
 from ..natnet.types import CameraInfo, Quaternion, RigidBody, Vector3
 
@@ -55,7 +56,9 @@ logger = logging.getLogger(__name__)
 #      "virtual" models (walls and slabs drawn in the tool), "holes",
 #      "to_ceiling", "ceiling_m", and "planning" (start / goal)
 # 1.2: a wall's "shape" has "points" (and "closed") instead of "start" / "end"
-# 1.3: "extruded" shapes (floor outlines) and "extrude_height_m"
+# 1.3: "extruded" shapes (floor outlines) and "extrude_height_m"; "cylinder"
+#      and "box" shapes (static obstacles on one loose marker); "to_floor";
+#      planning "source": "marker"
 _SCHEMA_VERSION = "1.3"
 
 
@@ -182,12 +185,16 @@ def _write_session(session: Session, session_dir: Path) -> None:
                                for k, v in hull.frame.to_dict().items()}
         if hull.extrude is not None:
             record["shape"] = hull.extrude.to_dict(session.extrude_height)
+        if hull.primitive is not None:
+            record["shape"] = hull.primitive.to_dict(session.extrude_height)
         if hull.wall is not None:
             record["shape"] = hull.wall.to_dict(session.ceiling)
         if hull.holes:
             record["holes"] = list(hull.holes)
         if hull.to_ceiling:
             record["to_ceiling"] = True
+        if hull.to_floor:
+            record["to_floor"] = True
         if hull.colour:
             record["color"] = hull.colour
         if hull.parts:
@@ -473,9 +480,11 @@ def load_session(path: Path) -> LoadedSession:
             frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
             extrude         = (ExtrudeSpec.from_dict(shape) if shape.get("type") == "extruded"
                                else None),
+            primitive       = primitive_from_dict(shape),
             wall            = spec_from_dict(shape),
             holes           = list(model.get("holes", [])),
             to_ceiling      = bool(model.get("to_ceiling", False)),
+            to_floor        = bool(model.get("to_floor", False)),
             colour          = normalise(model.get("color", "")),
         )
         bodies.append(RigidBody(

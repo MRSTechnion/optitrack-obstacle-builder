@@ -79,5 +79,14 @@
     {"id": 6, "position": [ 3.0, 3.1,  0.0], "is_corner": false},
     {"id": 7, "position": [ 0.0, 3.1,  2.0], "is_corner": false},
     {"id": 8, "position": [-3.0, 3.1,  0.0], "is_corner": false}
+  ],
+  "_comment_loose": "Loose markers (in no rigid body), native Y-up. World: three on the floor at (-1.5, 1.5), (-0.5, 1.5), (2.0, -1.5); one next to a wall_left marker and one inside pillar_1's outline (not guides); one 15 cm up, like a hand's reflection (not a guide)",
+  "loose_markers": [
+    [-1.5,  0.01, -1.5],
+    [-0.5,  0.01, -1.5],
+    [ 2.0,  0.01,  1.5],
+    [ 0.76, 0.0,   0.1],
+    [-0.1,  0.005, 0.05],
+    [ 0.0,  0.15,  1.5]
   ]
 }

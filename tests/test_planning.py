@@ -80,6 +80,24 @@ def test_reconstruct_start_by_position(world, session_dir):
     assert "Goal" not in p                                              # reserved: never extra
 
 
+def test_start_on_a_loose_marker(world, tmp_path):
+    points = planning_points(world.rigid_bodies, {"start": (2.0, -1.5, 0.3)}, {"start"})
+    assert points["start"] == PlanningPoint((2.0, -1.5, 0.3), "marker")    # wins too
+    s = build_session(build_all_hulls(world.rigid_bodies), build_boundary(world.cameras),
+                      world.rigid_bodies, planning=points)
+    d = export_session(s, tmp_path)
+    loaded = load_session(d)
+    assert loaded.planning["start"].source == "marker"
+    targets = targets_from_session(loaded)
+    assert targets["Start"].on_marker and targets["Start"].position_only
+    p = check_placement(targets, world.rigid_bodies, loose=[(2.01, -1.5, 0.01)])
+    assert p["Start"].state is State.PLACED                  # by the marker, not the body
+    p = check_placement(targets, world.rigid_bodies, loose=[(2.2, -1.5, 0.01)])
+    assert p["Start"].state is State.MISPLACED
+    np.testing.assert_allclose(p["Start"].move, (-0.2, 0.0, 0.0), atol=1e-9)
+    assert ros2.scene_content(d).tracked_points == {"goal"}       # not followed live
+
+
 def test_gazebo_markers_never_collide(session_dir):
     root = ET.parse(gazebo.write_world(session_dir)).getroot()
     for name, (x, y, z) in (("start", START), ("goal", (0.5, 0.5, 1.0))):

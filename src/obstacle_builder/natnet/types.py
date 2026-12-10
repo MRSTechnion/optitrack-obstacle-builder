@@ -179,12 +179,15 @@ class Frame:
     cameras:       Camera info — only populated on the first frame or on
                    explicit request (NatNet sends this less frequently).
     is_recording:  Whether Motive is currently recording (informational).
+    loose_markers: Markers that belong to no rigid body and have stayed
+                   still for a moment (loose_markers.StableMarkers).
     """
     frame_number: int
     timestamp: float
     rigid_bodies: list[RigidBody] = field(default_factory=list)
     cameras: list[CameraInfo] = field(default_factory=list)
     is_recording: bool = False
+    loose_markers: list[Vector3] = field(default_factory=list)
 
     @property
     def rigid_body_count(self) -> int:

@@ -107,16 +107,30 @@ which says where each comes from:
 
 - **tracked** — the rigid body is streamed by Motive;
 - **placed** — press **Place** and click on the floor in the 3D view (no
-  markers needed); then edit its x, y, z. A placed point wins over a tracked
-  one; **Clear** removes it (the tracked one is used again);
-- **none** — neither.
+  markers needed); then edit its x, y, z;
+- **on a marker** — click a guide (a loose marker on the floor, see
+  [Loose markers](#loose-markers-guides-cylinders-and-boxes)), then
+  **Start** or **Goal** under Properties. x and y follow the marker; set z
+  under Path planning;
+- **none** — none of these.
+
+A placed point, or one on a marker, wins over a tracked one; **Clear**
+removes it (the tracked one is used again).
+
+**Prefer a rigid body.** A Start / Goal rigid body is known by its name and
+followed live (by `--live` in ROS 2 too). A single marker is known only by
+its position: it can be confused with another loose marker near it, its
+point is lost while it is hidden, and it is exported as a fixed point.
+Use a marker for a quick setup; use a rigid body when the start or goal
+moves or must be reliable.
 
 Position only (no heading): x and y matter most; z is saved too, and can
 be set for a placed point. They are saved in `scene.json` (`"planning"`)
 and exported as markers that never collide (Gazebo), sites (MuJoCo) and
 `PoseStamped` topics (ROS 2); the OMPL example uses them when `--start` /
 `--goal` are left out. Reconstruction guides tracked ones back into place
-like obstacles (by position).
+like obstacles (by position), and ones on a marker by the loose marker
+nearest their saved place.
 
 ## Outlines on the floor (extruded obstacles)
 
@@ -137,6 +151,38 @@ The outline is **convex**: markers inside it are ignored. For an L shape
 (or any shape with an inward corner), make one rigid body per convex
 piece, e.g. two rectangles. To keep it a solid hull as the markers are
 (e.g. a thin mat), choose **Solid**.
+
+## Loose markers: guides, cylinders and boxes
+
+A single marker on the floor that belongs to no rigid body is a **loose
+marker**. Motive cannot track one marker as a rigid body and gives it no
+name (its ID changes whenever it is hidden), so the tool knows it by its
+position only. Use loose markers for **static** things; anything a robot
+interacts with should be a proper rigid body (3+ markers).
+
+- **Guides.** Loose markers on the floor show in the 3D view as small
+  rings (**Guides** next to *Extrude height* hides them). Drawing a wall
+  snaps a click near a guide onto it, so walls can follow markers laid on
+  the floor. A guide used as a wall's corner, or by a cylinder or box, is
+  no longer shown. Guides are not exported and not reconstructed.
+- **Cylinder or box.** Click a guide, then **Cylinder** or **Box** under
+  Properties: an obstacle standing on the floor, centred on the marker —
+  *Radius*, or *Width*, *Depth* and *Rotation* (around z), and *Height*
+  (the session's *Extrude height*, its own, or *Extend to ceiling*). It is a
+  normal obstacle (○ / ▭ in the table): exported, coloured, reconstructed
+  by finding a loose marker near its saved place. It follows its marker if
+  that moves a little (within 3 cm), and stays where it was last seen if
+  the marker is hidden. **Delete** (or the Delete key) makes the marker a
+  guide again.
+- **Start or goal.** Click a guide, then **Start** or **Goal**: the point
+  for path planning, on the marker (see
+  [Start and goal](#start-and-goal-path-planning) — a rigid body is more
+  reliable).
+
+A loose marker counts only once it has stayed still for a second, below
+10 cm, and not next to (or inside the outline of) a rigid body — so a hand
+near the markers, or a rigid body that briefly loses tracking (its markers
+then stream as loose ones), does not make guides.
 
 ## Gates and hoops (frame obstacles)
 
@@ -211,14 +257,25 @@ Walls are saved as `"type": "virtual"` and used by every export (collision
 checks, OctoMap, ROS 2 markers and MoveIt, Gazebo, MuJoCo). Reconstruction
 draws them but does not check them (Motive cannot see them).
 
-### Up to the ceiling
+### Down to the floor, up to the ceiling
 
-Select an obstacle and tick **Extend to ceiling** under Properties, so
-planners cannot pass over it. A solid obstacle becomes a column up to the
+Markers sit a little above the surface they are on, so an obstacle built
+from them floats 1–2 cm above the floor. **Extend to floor** (under
+Properties) lowers its bottom to the floor. It is on by default — shown as
+*(auto)* — for every obstacle whose lowest marker is within 5 cm of the
+floor, and off for those higher up (a hoop on a stand, something hanging);
+tick or untick it to choose. A standing gate gets legs below its bottom
+bar, a lying hoop a skirt down from its rim; the opening stays free.
+Extruded outlines, cylinders, boxes and walls start on the floor already.
+
+Tick **Extend to ceiling** so planners cannot pass over an obstacle. A solid obstacle becomes a column up to the
 ceiling. A gate keeps its opening: a standing gate is closed above its top
 bar, and a lying hoop gets a chimney from its rim up to the ceiling (so the
 way through is up the chimney). With corridor walls up to its sides, a
 standing gate extended to the ceiling leaves only its opening free.
+
+With several obstacles selected, Properties shows both options for all of
+them at once (partly ticked when they differ; a click ticks them all).
 
 ## Colours
 
@@ -284,6 +341,10 @@ rigid body name and drawn with the saved shapes, so each obstacle must be
 the **same rigid body** in Motive as when it was exported: same name, same
 markers, same pivot. Keep the Motive project or its rigid body assets
 between sessions.
+
+Cylinders and boxes on a loose marker have no rigid body: each is matched to
+the loose marker nearest its saved one (within 50 cm), by position only.
+Drawn walls are not checked — they come back exactly as they were drawn.
 
 Without Motive, **Dev → Load mock scene** works as a stand-in for the live
 scene. To try the mode out, load it and reconstruct
@@ -523,9 +584,10 @@ See `docs/marker_placement_guide.md` for how to place reflective markers
 on physical obstacles so the tool can reconstruct their geometry.
 
 Obstacles are built from the marker centres, so they are accurate to about
-a marker's height (1–2 cm). In particular, they float slightly above the
-floor, since the lowest markers sit a little above it. See the guide's
-*Accuracy* section.
+a marker's height (1–2 cm). They would float slightly above the floor,
+since the lowest markers sit a little above it; *Extend to floor* (on by
+default for obstacles standing on the floor) closes that gap. See the
+guide's *Accuracy* section.
 
 ## Output structure
 

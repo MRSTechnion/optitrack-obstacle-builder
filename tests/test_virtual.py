@@ -18,6 +18,8 @@ from obstacle_builder.geometry.virtual import (
     _subtract,
     build_box,
     extend_to_ceiling,
+    extend_to_floor,
+    stands_on_floor,
 )
 from obstacle_builder.natnet.types import Marker, Quaternion, RigidBody, Vector3
 from obstacle_builder.scene.scene_writer import build_session, export_session, load_session
@@ -125,6 +127,44 @@ def test_extend_to_ceiling():
     assert world[:, 2].min() == pytest.approx(0.0) and world[:, 2].max() == pytest.approx(CEILING)
     assert tall.to_ceiling and tall.volume == pytest.approx(0.4 * 0.4 * CEILING, rel=1e-6)
     assert extend_to_ceiling(tall, body, 1.0) is tall                       # already above it
+
+
+def test_extend_to_floor():
+    cube = [(x, y, z) for x in (0, 0.4) for y in (0, 0.4) for z in (0.02, 0.42)]   # 2 cm up
+    body = _body("box", cube, yaw_deg=20)
+    hull = build_all_hulls([body])["box"]
+    low = extend_to_floor(hull, body)
+    rot = Rotation.from_quat(body.orientation.as_tuple())
+    world = rot.apply(low.vertices) + body.position.as_tuple()
+    assert world[:, 2].min() == pytest.approx(0.0) and world[:, 2].max() == pytest.approx(0.42)
+    assert low.to_floor and not low.to_ceiling
+    assert low.volume == pytest.approx(0.4 * 0.4 * 0.42, rel=1e-6)
+    assert extend_to_floor(low, body) is low                                 # already on it
+    both = extend_to_ceiling(low, body, CEILING)                             # a full column
+    assert both.to_floor and both.to_ceiling
+    assert both.volume == pytest.approx(0.4 * 0.4 * CEILING, rel=1e-6)
+
+
+def test_stands_on_floor():
+    assert stands_on_floor(_body("low", [(0, 0, 0.04), (1, 0, 0.3), (0, 1, 0.3)]))
+    assert not stands_on_floor(_body("high", [(0, 0, 0.06), (1, 0, 0.3), (0, 1, 0.3)]))
+
+
+def test_frames_to_the_floor_keep_their_opening():
+    vbody, hbody = _body("vgate", _VGATE), _body("hgate", _HGATE)
+    spec = FrameSpec(width=0.05, depth=0.05)
+    hulls = {b.name: extend_to_floor(build_frame(b, spec), b) for b in (vbody, hbody)}
+    world = CollisionWorld()
+    for name, body in (("vgate", vbody), ("hgate", hbody)):
+        for verts, _ in hulls[name].convex_parts:
+            world.add_convex(name, verts, body.position.as_tuple(), body.orientation.as_tuple())
+    # Standing gate (bottom bar at 0.5 m): closed below it, the opening still free
+    assert world.collides(Sphere(0.05), (0.0, 2.0, 0.2))
+    assert not world.collides(Sphere(0.3), (0.0, 2.0, 1.0))
+    assert not world.collides(Sphere(0.05), (0.0, 2.0, 1.8))               # nothing above it
+    # Lying hoop: a skirt down from its rim, open in the middle
+    assert not world.collides(Sphere(0.3), (2.0, 0.0, 0.5))
+    assert world.collides(Sphere(0.02), (1.6, 0.0, 0.5))                    # the skirt
 
 
 def test_session_round_trip(tmp_path):

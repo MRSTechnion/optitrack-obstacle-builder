@@ -4,13 +4,17 @@ Start and goal for path planning.
 Like the boundary, they are reserved rigid body names in Motive: bodies named
 "Start" and "Goal" (any case) are never obstacles — the tool keeps only their
 position. A small plate with 3+ markers, defined as a rigid body, marks each.
-They can also be placed by clicking on the floor in the app; a placed point
-wins over a tracked one of the same name.
+They can also be placed in the app — by clicking on the floor, or on a
+loose marker (loose_markers.py: the point then follows that marker); a
+point placed in the app wins over a tracked one of the same name.
 
 Saved in scene.json as
 
     "planning": {"start": {"position": [x, y, z], "source": "tracked"},
                  "goal":  {"position": [x, y, z], "source": "placed"}}
+
+source: "tracked" (a rigid body), "placed" (clicked on the floor) or
+"marker" (on a loose marker: x, y are the marker's, z is set in the app).
 
 Position only (no heading): x and y matter most; z is saved too, and a user
 may set another height for their robot.
@@ -26,6 +30,7 @@ from dataclasses import dataclass
 from .natnet.types import RigidBody
 
 START, GOAL = "start", "goal"
+TRACKED, PLACED, MARKER = "tracked", "placed", "marker"     # sources
 POINTS = (START, GOAL)                      # keys, in display order
 LABELS = {START: "Start", GOAL: "Goal"}
 COLOURS = {START: "#27AE60", GOAL: "#E74C3C"}   # green, red
@@ -42,7 +47,7 @@ def is_reserved(name: str) -> bool:
 @dataclass(frozen=True)
 class PlanningPoint:
     position: tuple[float, float, float]     # world, Z-up, metres
-    source:   str = "tracked"                # "tracked" (Motive) or "placed" (in the app)
+    source:   str = TRACKED                  # TRACKED (Motive), PLACED or MARKER (in the app)
 
     def to_dict(self) -> dict:
         return {"position": [round(float(v), 6) for v in self.position], "source": self.source}
@@ -50,7 +55,7 @@ class PlanningPoint:
     @classmethod
     def from_dict(cls, d: dict) -> PlanningPoint:
         x, y, z = d["position"]
-        return cls((float(x), float(y), float(z)), d.get("source", "tracked"))
+        return cls((float(x), float(y), float(z)), d.get("source", TRACKED))
 
 
 def tracked_points(bodies: list[RigidBody]) -> dict[str, PlanningPoint]:
@@ -59,18 +64,23 @@ def tracked_points(bodies: list[RigidBody]) -> dict[str, PlanningPoint]:
     for b in bodies:
         key = b.name.strip().lower()
         if key in POINTS and b.tracking_valid:
-            out[key] = PlanningPoint(b.position.as_tuple(), "tracked")
+            out[key] = PlanningPoint(b.position.as_tuple(), TRACKED)
     return out
 
 
 def planning_points(
     bodies: list[RigidBody],
     placed: dict[str, tuple[float, float, float]] | None = None,
+    on_marker: set[str] | frozenset = frozenset(),
 ) -> dict[str, PlanningPoint]:
-    """Start and goal: placed in the app if so, else tracked, else absent."""
+    """
+    Start and goal: placed in the app if so (on a loose marker for the keys
+    in `on_marker`), else tracked, else absent.
+    """
     out = tracked_points(bodies)
     for key, pos in (placed or {}).items():
-        out[key] = PlanningPoint(tuple(float(v) for v in pos), "placed")
+        out[key] = PlanningPoint(tuple(float(v) for v in pos),
+                                 MARKER if key in on_marker else PLACED)
     return {k: out[k] for k in POINTS if k in out}
 
 

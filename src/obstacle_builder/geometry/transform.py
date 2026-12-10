@@ -198,6 +198,7 @@ def convert_frame(frame: Frame, z_up: bool = True) -> Frame:
         rigid_bodies = converted_bodies,
         cameras      = converted_cameras,
         is_recording = frame.is_recording,
+        loose_markers = [convert_position(m, z_up) for m in frame.loose_markers],
     )
 
 
@@ -239,6 +240,12 @@ def _convert_camera(cam: CameraInfo, z_up: bool) -> CameraInfo:
 # Motive "Up Axis = Z" streaming → OptiTrack native (Y-up)
 # ---------------------------------------------------------------------------
 
+def zup_stream_position_to_native(v: Vector3) -> Vector3:
+    """A position from Motive's Z-up stream, back in native Y-up (see below)."""
+    # inverse of: world = (x, -z, y)  ->  native = (x, z_w, -y_w)
+    return Vector3(v.x, v.z, -v.y)
+
+
 def zup_stream_to_native(body: RigidBody) -> RigidBody:
     """
     Undo Motive's Z-up streaming conversion for one rigid body.
@@ -251,9 +258,7 @@ def zup_stream_to_native(body: RigidBody) -> RigidBody:
 
     Exact inverse of _convert_rigid_body(body, z_up=True).
     """
-    def pos(v: Vector3) -> Vector3:
-        # inverse of: world = (x, -z, y)  ->  native = (x, z_w, -y_w)
-        return Vector3(v.x, v.z, -v.y)
+    pos = zup_stream_position_to_native
 
     q = body.orientation
     q_native = _R_OPTITRACK_TO_WORLD.inv() * Rotation.from_quat([q.qx, q.qy, q.qz, q.qw])

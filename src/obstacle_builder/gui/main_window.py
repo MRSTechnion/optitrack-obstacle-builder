@@ -35,6 +35,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 from PyQt6.QtCore import QFile, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QPixmap
 from PyQt6.QtWidgets import (
@@ -55,7 +56,6 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QStackedWidget,
     QStatusBar,
     QVBoxLayout,
     QWidget,
@@ -74,18 +74,29 @@ from ..geometry.hull import (
     build_hull,
     frame_is_horizontal,
 )
+from ..geometry.primitive import PrimitiveSpec, build_primitive
 from ..geometry.transform import convert_frame
-from ..geometry.virtual import Opening, SlabSpec, WallSpec, build_box, extend_to_ceiling
+from ..geometry.virtual import (
+    Opening,
+    SlabSpec,
+    WallSpec,
+    build_box,
+    extend_to_ceiling,
+    extend_to_floor,
+    stands_on_floor,
+)
+from ..loose_markers import FOLLOW_M, guide_points, nearest
 from ..natnet.client import DEFAULT_SERVER_IP, MockNatNetConnection, NatNetConnection
 from ..natnet.types import Frame
 from ..planning import COLOURS as PLANNING_COLOURS
-from ..planning import LABELS, is_reserved, planning_points
+from ..planning import LABELS, MARKER, is_reserved, planning_points
 from ..reconstruct import (
     ANGLE_TOL_DEG,
     POSITION_TOL_M,
     State,
     check_placement,
     is_complete,
+    marker_bodies,
     summary,
     targets_from_session,
 )
@@ -97,7 +108,8 @@ from .export_dialog import ExportDialog, ExportOptions
 from .obstacle_table import ObstacleTable
 from .placement_table import STATUS_COLOURS, PlacementTable
 from .planning_panel import PlanningPanel
-from .shape_panel import ShapePanel
+from .primitive_panel import GuidePanel, PrimitivePanel
+from .shape_panel import ExtendPanel, ShapePanel
 from .viewport import Viewport3D
 from .wall_panel import SlabPanel, WallPanel
 
@@ -110,6 +122,34 @@ RESOURCES = Path(__file__).parent / "resources"   # logo and icon
 # Worker thread — NatNet connect + capture runs off the main thread
 # so the GUI never freezes
 # ---------------------------------------------------------------------------
+
+class _PageStack(QWidget):
+    """
+    Pages, one shown at a time. Unlike QStackedWidget it is only as tall as
+    the shown page (the others are hidden, so they take no room).
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._current = None
+
+    def addWidget(self, page: QWidget):
+        self._layout.addWidget(page)
+        page.setVisible(self._current is None)
+        if self._current is None:
+            self._current = page
+
+    def currentWidget(self) -> QWidget | None:
+        return self._current
+
+    def setCurrentWidget(self, page: QWidget):
+        for k in range(self._layout.count()):
+            w = self._layout.itemAt(k).widget()
+            w.setVisible(w is page)
+        self._current = page
+
 
 class _ConnectWorker(QThread):
     """
@@ -181,13 +221,31 @@ class MainWindow(QMainWindow):
         # (others: a solid hull, or extruded if it is an outline on the floor)
         self._shapes: dict[str, FrameSpec | ExtrudeSpec | str] = {}
         self._walls: dict[str, WallSpec | SlabSpec] = {}   # walls and slabs drawn in the tool
-        self._wall_bodies: list = []              # their stand-in rigid bodies (poses)
+        self._fixed_bodies: list = []             # stand-in rigid bodies (poses) of walls,
+                                                  # cylinders and boxes
+        # Loose markers (in no rigid body; loose_markers.py): the latest steady
+        # ones, those shown as guides, the selected guide, and where each rigid
+        # body's markers were last seen (a body that loses tracking shows its
+        # markers as loose ones: they are not guides)
+        self._loose: list[tuple] = []
+        self._guides: list[tuple] = []
+        self._selected_guide: tuple | None = None
+        self._body_markers: dict[str, np.ndarray] = {}
+        # Cylinders / boxes placed on loose markers (name → PrimitiveSpec), and
+        # whether each one's marker is seen now
+        self._primitives: dict[str, PrimitiveSpec] = {}
+        self._primitive_seen: dict[str, bool] = {}
         self._to_ceiling: set[str] = set()        # solid obstacles extended to the ceiling
+        # Extended to the floor: chosen per obstacle (name → on), else the
+        # default — on when it stands on the floor (name → on, per rebuild)
+        self._to_floor: dict[str, bool] = {}
+        self._floor_auto: dict[str, bool] = {}
         self._ceiling_from_user = False           # Ceiling edited (else: the cameras' height)
         self._drawing: str | None = None          # "wall" while drawing one
         # Start / goal for path planning: placed in the app (key → xyz), and
         # the current ones (placed, else tracked) — planning.PlanningPoint
         self._placed: dict[str, tuple] = {}
+        self._on_marker: set[str] = set()         # placed keys on a loose marker (follow it)
         self._planning: dict = {}
         self._placing: str | None = None          # "start" / "goal" while placing one
         self._colours: dict[str, str] = {}        # colours chosen in the app (name → #hex)
@@ -239,6 +297,7 @@ class MainWindow(QMainWindow):
         self._viewport.floor_path_picked.connect(self._on_floor_path)
         self._viewport.floor_pick_cancelled.connect(self._on_floor_pick_cancelled)
         self._viewport.floor_point_picked.connect(self._on_floor_point)
+        self._viewport.guide_clicked.connect(self._on_guide_clicked)
         splitter.addWidget(self._viewport)
 
         sidebar = self._build_sidebar()
@@ -357,6 +416,14 @@ class MainWindow(QMainWindow):
         extrude_row = QHBoxLayout()
         extrude_row.addWidget(QLabel("Extrude height:"))
         extrude_row.addWidget(self._extrude_spin, stretch=1)
+        self._chk_guides = QCheckBox("Guides")
+        self._chk_guides.setChecked(True)
+        self._chk_guides.setToolTip(
+            "Show loose markers on the floor (in no rigid body, still for 1 s) in the\n"
+            "3D view. Drawing a wall snaps to them; click one to place a cylinder or\n"
+            "box on it. Guides are not exported.")
+        self._chk_guides.toggled.connect(self._viewport.set_guides_visible)
+        extrude_row.addWidget(self._chk_guides)
         obs_layout.addLayout(extrude_row)
         obs_layout.addWidget(self._obstacle_table, stretch=1)
         wall_row = QHBoxLayout()
@@ -373,6 +440,10 @@ class MainWindow(QMainWindow):
         self._shape_panel = ShapePanel(self)
         self._shape_panel.spec_changed.connect(self._on_shape_changed)
         self._shape_panel.ceiling_changed.connect(self._on_to_ceiling)
+        self._shape_panel.floor_changed.connect(self._on_to_floor)
+        self._extend_panel = ExtendPanel(self)
+        self._extend_panel.ceiling_changed.connect(self._on_to_ceiling)
+        self._extend_panel.floor_changed.connect(self._on_to_floor)
         self._wall_panel = WallPanel(self)
         self._slab_panel = SlabPanel(self)
         self._wall_panel.points_changed.connect(self._on_wall_points)
@@ -380,17 +451,26 @@ class MainWindow(QMainWindow):
         self._wall_panel.split_requested.connect(self._split_selected_wall)
         for panel in (self._wall_panel, self._slab_panel):
             panel.delete_requested.connect(self._delete_selected_walls)
-        self._props_stack = QStackedWidget()
-        self._props_stack.addWidget(self._shape_panel)
-        self._props_stack.addWidget(self._wall_panel)
-        self._props_stack.addWidget(self._slab_panel)
+        self._guide_panel = GuidePanel(self)
+        self._guide_panel.make_requested.connect(self._on_make_primitive)
+        self._guide_panel.point_requested.connect(self._on_guide_point)
+        self._primitive_panel = PrimitivePanel(self)
+        self._primitive_panel.spec_changed.connect(self._on_primitive_changed)
+        self._primitive_panel.ceiling_changed.connect(self._on_to_ceiling)
+        self._primitive_panel.delete_requested.connect(self._delete_selected_walls)
+        self._props_stack = _PageStack()
+        for panel in (self._shape_panel, self._wall_panel, self._slab_panel,
+                      self._guide_panel, self._primitive_panel, self._extend_panel):
+            self._props_stack.addWidget(panel)
         props = QWidget()
         props_layout = QVBoxLayout(props)
         props_layout.setContentsMargins(8, 0, 0, 0)
-        colour_row = QHBoxLayout()
+        self._colour_row = QWidget()
+        colour_row = QHBoxLayout(self._colour_row)
+        colour_row.setContentsMargins(0, 0, 0, 0)
         colour_row.addWidget(QLabel("Colour:"))
         colour_row.addWidget(self._colour_button, stretch=1)
-        props_layout.addLayout(colour_row)
+        props_layout.addWidget(self._colour_row)
         props_layout.addWidget(self._props_stack)
         self._properties = props
         self._props_hint = QLabel("Select an obstacle in the table\n(Ctrl / Shift + click: several).")
@@ -671,9 +751,11 @@ class MainWindow(QMainWindow):
         # (also when its frame could not be built, to switch it back to solid)
         sel = self._selected_obstacle
         many = len(self._selection) > 1 and all(n in self._hulls for n in self._selection)
+        guide = self._selected_guide is not None and not viewing and not recon
         editable = (sel in self._hulls or sel in self._shapes or sel in self._skipped_bodies
-                    or sel in self._walls or many)
+                    or sel in self._walls or sel in self._primitives or many or guide)
         shown = editable or (viewing and sel in self._hulls)   # a saved one: shown, read-only
+        self._colour_row.setVisible(not guide)
         self._properties.setVisible(shown)
         self._props_hint.setVisible(not shown)
         self._properties.setEnabled(editable and not viewing and not recon)
@@ -730,6 +812,8 @@ class MainWindow(QMainWindow):
         self._skipped_bodies = []
         self._selected_obstacle = None
         self._selection      = []
+        self._loose, self._guides, self._selected_guide = [], [], None
+        self._body_markers   = {}
         self._planning       = {}
         self._boundary       = None
         self._session        = None
@@ -909,15 +993,19 @@ class MainWindow(QMainWindow):
         if self._recon_session is None or self._client is None:
             return
         latest = self._client.latest_frame
-        bodies = convert_frame(latest).rigid_bodies if latest is not None else []
+        world = convert_frame(latest) if latest is not None else None
+        bodies = world.rigid_bodies if world is not None else []
+        loose = [m.as_tuple() for m in world.loose_markers] if world is not None else []
         placements = check_placement(
             self._recon_targets, bodies,
             position_tol = self._recon_pos_tol.value() / 100.0,
             angle_tol    = self._recon_angle_tol.value(),
+            loose        = loose,
         )
         self._add_extra_hulls(bodies, placements)
         tracked = [b for b in bodies if b.tracking_valid and (
                    b.name in self._recon_targets or self._recon_extra_hulls.get(b.name))]
+        tracked += marker_bodies(self._recon_targets, placements, self._recon_session.bodies)
         self._viewport.update_poses(tracked)
         self._viewport.set_status_colours(
             {name: STATUS_COLOURS[p.state] for name, p in placements.items()})
@@ -936,9 +1024,16 @@ class MainWindow(QMainWindow):
             name = LABELS[key]
             pins[f"{key}_target"] = (saved.position, to_rgb(PLANNING_COLOURS[key]), True)
             p = placements.get(name)
-            if key in live and p is not None:
-                pins[key] = (live[key].position, STATUS_COLOURS[p.state], False)
-                guides.append((live[key].position, saved.position))
+            now = None
+            if saved.source == MARKER:                 # on a loose marker: where it is
+                if p is not None and p.move is not None:
+                    now = (saved.position[0] - p.move[0], saved.position[1] - p.move[1],
+                           saved.position[2])
+            elif key in live:
+                now = live[key].position
+            if now is not None and p is not None:
+                pins[key] = (now, STATUS_COLOURS[p.state], False)
+                guides.append((now, saved.position))
         self._viewport.set_pins(pins, guides)
 
     def _add_extra_hulls(self, bodies: list, placements: dict):
@@ -965,7 +1060,7 @@ class MainWindow(QMainWindow):
         if self._session is not None:
             return self._session.bodies
         frame_bodies = self._world_frame.rigid_bodies if self._world_frame else []
-        return [*frame_bodies, *self._wall_bodies]
+        return [*frame_bodies, *self._fixed_bodies]
 
     # ------------------------------------------------------------------
     # Worker management
@@ -1012,6 +1107,8 @@ class MainWindow(QMainWindow):
         # Convert to world frame
         z_up = self._radio_zup.isChecked()
         self._world_frame = convert_frame(frame, z_up=z_up)
+        self._loose = [m.as_tuple() for m in self._world_frame.loose_markers]
+        self._remember_body_markers(self._world_frame.rigid_bodies)
 
         # Rebuild geometry
         self._rebuild_geometry()
@@ -1049,15 +1146,24 @@ class MainWindow(QMainWindow):
             b for b in self._world_frame.rigid_bodies
             if b is not boundary_body and not is_reserved(b.name)
         ]
-        self._planning = planning_points(self._world_frame.rigid_bodies, self._placed)
+        self._follow_points()
+        self._planning = planning_points(self._world_frame.rigid_bodies, self._placed,
+                                         self._on_marker)
         self._show_pins(self._planning)
 
         self._hulls = build_all_hulls(obstacle_bodies, self._shapes, self._extrude_spin.value())
         # Bodies that could not become obstacles (untracked, too few markers…)
         self._skipped_bodies = [b.name for b in obstacle_bodies if b.name not in self._hulls]
 
-        # Solid obstacles extended up to the ceiling
+        # Obstacles extended down to the floor (by default those standing on
+        # it: the gap is only the markers' height) and up to the ceiling
         frame_bodies = {b.name: b for b in obstacle_bodies}
+        self._floor_auto = {}
+        for name, hull in self._hulls.items():
+            if hull.extrude is None and name in frame_bodies:   # an outline starts on it
+                self._floor_auto[name] = auto = stands_on_floor(frame_bodies[name])
+                if self._to_floor.get(name, auto):
+                    self._hulls[name] = extend_to_floor(hull, frame_bodies[name])
         ceiling = self._ceiling_spin.value()
         for name in self._to_ceiling:
             if name in self._hulls and name in frame_bodies:
@@ -1067,13 +1173,30 @@ class MainWindow(QMainWindow):
         # a gate (frame obstacle) stands in them
         openings = [op for name, h in self._hulls.items() if h.frame is not None
                     if (op := Opening.of(h, frame_bodies[name])) is not None]
-        self._wall_bodies = []
+        self._fixed_bodies = []
         for name, spec in self._walls.items():
             built = build_box(name, spec, ceiling, openings)
             if built is not None:
                 self._hulls[name], body = built
-                self._wall_bodies.append(body)
+                self._fixed_bodies.append(body)
+
+        # Cylinders and boxes on loose markers: each follows its marker (if
+        # seen, within a few cm), else stays where it was last seen
+        for name, spec in list(self._primitives.items()):
+            marker = nearest(spec.centre, self._loose, FOLLOW_M)
+            self._primitive_seen[name] = marker is not None
+            if marker is not None:
+                spec = self._primitives[name] = replace(spec, centre=marker[:2])
+            built = build_primitive(name, spec, self._extrude_spin.value())
+            if built is None:
+                continue
+            hull, body = built
+            if name in self._to_ceiling:
+                hull = extend_to_ceiling(hull, body, ceiling)
+            self._hulls[name] = hull
+            self._fixed_bodies.append(body)
         self._fill_colours(self._hulls)
+        self._update_guides()
 
         # Boundary
         wall_height = (
@@ -1110,7 +1233,7 @@ class MainWindow(QMainWindow):
             bodies,
             unbuilt = self._skipped_bodies,
         )
-        self._viewport.set_fixed_poses(self._wall_bodies)
+        self._viewport.set_fixed_poses(self._fixed_bodies)
         self._viewport.update_scene(
             self._hulls,
             self._boundary,
@@ -1164,6 +1287,9 @@ class MainWindow(QMainWindow):
 
     def _on_obstacles_selected(self, names: list):
         """Highlight the selected obstacle(s) in the viewport, show their properties."""
+        if names and self._selected_guide is not None:      # the table wins over a guide
+            self._selected_guide = None
+            self._viewport.set_guides(self._guides)
         self._selection = list(names)
         self._selected_obstacle = names[0] if len(names) == 1 else None
         self._viewport.set_selected(names)
@@ -1173,6 +1299,10 @@ class MainWindow(QMainWindow):
 
     def _selected_walls(self) -> list[str]:
         return [n for n in self._selection if n in self._walls]
+
+    def _selected_drawn(self) -> list[str]:
+        """Selected objects made in the tool (walls, cylinders, boxes): they can be deleted."""
+        return [n for n in self._selection if n in self._walls or n in self._primitives]
 
     def _show_properties(self, names):
         """
@@ -1190,12 +1320,27 @@ class MainWindow(QMainWindow):
                 self._wall_panel.show_holes(sorted({g for h in hulls for g in h.holes}))
                 self._show_page(self._wall_panel)
                 self._props_stack.setVisible(True)
+            elif not walls:                               # obstacles: to floor / ceiling
+                self._extend_panel.show_states(
+                    [self._floor_state(n) for n in names if n in self._floor_auto],
+                    [n in self._to_ceiling or bool(self._hulls[n].to_ceiling)
+                     for n in names if n in self._hulls])
+                self._show_page(self._extend_panel)
+                self._props_stack.setVisible(True)
             else:
                 self._props_stack.setVisible(False)       # mixed kinds: the colour only
             return
         self._props_stack.setVisible(True)
         name = names[0]
         hull = self._hulls.get(name)
+        spec = self._primitives.get(name) or (hull.primitive if hull is not None else None)
+        if spec is not None:                                  # a cylinder / box
+            self._primitive_panel.show_spec(
+                spec, to_ceiling=name in self._to_ceiling or bool(hull and hull.to_ceiling),
+                seen=self._primitive_seen.get(name, self._session is None),
+                session_height=self._extrude_spin.value())
+            self._show_page(self._primitive_panel)
+            return
         spec = self._walls.get(name) or (hull.wall if hull is not None else None)
         if spec is not None:                                  # a drawn wall / slab
             panel = self._slab_panel if isinstance(spec, SlabSpec) else self._wall_panel
@@ -1212,17 +1357,14 @@ class MainWindow(QMainWindow):
             to_ceiling     = name in self._to_ceiling or bool(hull and hull.to_ceiling),
             horizontal     = horizontal,
             session_height = self._extrude_spin.value(),
+            to_floor       = self._floor_state(name),
+            floor_auto     = name in self._floor_auto and name not in self._to_floor,
         )
         self._show_page(self._shape_panel)
 
     def _show_page(self, page: QWidget):
-        """Show one Properties page; the others take no room (the stack fits it)."""
-        for k in range(self._props_stack.count()):
-            w = self._props_stack.widget(k)
-            policy = QSizePolicy.Policy.Preferred if w is page else QSizePolicy.Policy.Ignored
-            w.setSizePolicy(policy, policy)
+        """Show one Properties page."""
         self._props_stack.setCurrentWidget(page)
-        self._props_stack.adjustSize()
 
     def _fill_colours(self, hulls: dict):
         """Give every obstacle its colour: chosen in the app, saved, or by order."""
@@ -1270,20 +1412,145 @@ class MainWindow(QMainWindow):
         self._rebuild_geometry()
         self._set_status(f"Added {name} — adjust it under Properties.")
 
-    def _new_wall_name(self) -> str:
-        taken = set(self._hulls) | set(self._walls) | set(self._skipped_bodies)
+    def _new_wall_name(self, prefix: str = "wall") -> str:
+        taken = (set(self._hulls) | set(self._walls) | set(self._primitives)
+                 | set(self._skipped_bodies))
         n = 1
-        while f"wall_{n}" in taken:
+        while f"{prefix}_{n}" in taken:
             n += 1
-        return f"wall_{n}"
+        return f"{prefix}_{n}"
+
+    # ------------------------------------------------------------------
+    # Loose markers: guides, and cylinders / boxes placed on them
+    # ------------------------------------------------------------------
+
+    def _remember_body_markers(self, bodies: list):
+        """Where each tracked rigid body's markers are (kept while it is lost)."""
+        for b in bodies:
+            if b.tracking_valid and b.markers:
+                self._body_markers[b.name] = np.asarray(b.marker_positions, dtype=float)
+
+    def _update_guides(self):
+        """
+        The loose markers that are guides: on the floor, not a rigid body's,
+        not used — by a cylinder / box, or as a wall's corner.
+        """
+        taken = [(*spec.centre, 0.0) for spec in self._primitives.values()]
+        taken += [(*self._placed[k][:2], 0.0) for k in self._on_marker]
+        taken += [(*p, 0.0) for spec in self._walls.values() for p in spec.points]
+        outlines = [n for n in self._body_markers if n.lower() != BOUNDARY_BODY_NAME]
+        self._guides = guide_points(self._loose, self._body_markers, outlines, taken)
+        if self._selected_guide is not None:
+            self._selected_guide = nearest(self._selected_guide, self._guides, FOLLOW_M)
+        self._viewport.set_guides(self._guides, self._selected_guide)
+
+    def _on_guide_clicked(self, point):
+        """A click on a guide in the 3D view (or None: elsewhere)."""
+        if self._session is not None or self._recon_session is not None:
+            return
+        if point is None:
+            if self._selected_guide is not None:
+                self._selected_guide = None
+                self._viewport.set_guides(self._guides)
+                self._update_ui_state()
+            return
+        self._selected_guide = tuple(point)
+        self._selection, self._selected_obstacle = [], None
+        self._obstacle_table.blockSignals(True)
+        self._obstacle_table.clearSelection()
+        self._obstacle_table.blockSignals(False)
+        self._viewport.set_selected([])
+        self._viewport.set_guides(self._guides, self._selected_guide)
+        self._guide_panel.show_guide(point)
+        self._props_stack.setVisible(True)
+        self._show_page(self._guide_panel)
+        self._update_ui_state()
+
+    def _on_make_primitive(self, kind: str):
+        """Guide panel → Cylinder / Box: place one on the selected guide."""
+        point = self._selected_guide
+        if point is None:
+            return
+        name = self._new_wall_name(kind)
+        self._primitives[name] = PrimitiveSpec(kind, point[:2])
+        self._selected_guide = None
+        self._selection, self._selected_obstacle = [name], name
+        self._rebuild_geometry()
+        self._set_status(f"Added {name} on the marker at ({point[0]:.2f}, {point[1]:.2f}) — "
+                         "set its size under Properties.")
+
+    def _on_guide_point(self, key: str):
+        """Guide panel → Start / Goal: put it on the selected guide (it follows the marker)."""
+        point = self._selected_guide
+        if point is None:
+            return
+        z = self._placed.get(key, (0.0, 0.0, 0.0))[2]
+        self._placed[key] = (float(point[0]), float(point[1]), z)
+        self._on_marker.add(key)
+        self._selected_guide = None
+        self._rebuild_geometry()
+        self._set_status(f"{LABELS[key]} on the marker at ({point[0]:.2f}, {point[1]:.2f}) — "
+                         "set its height under Path planning.")
+
+    def _follow_points(self) -> bool:
+        """Start / goal on a loose marker: move with it (if seen). True if one moved."""
+        moved = False
+        for key in self._on_marker:
+            x, y, z = self._placed[key]
+            m = nearest((x, y), self._loose, FOLLOW_M)
+            if m is not None and np.hypot(m[0] - x, m[1] - y) > 0.005:
+                self._placed[key] = (m[0], m[1], z)
+                moved = True
+        return moved
+
+    def _on_primitive_changed(self, spec: PrimitiveSpec):
+        """Primitive panel: the selected cylinder's / box's size (it stays on its marker)."""
+        sel = self._selected_obstacle
+        if sel in self._primitives:
+            self._primitives[sel] = replace(spec, centre=self._primitives[sel].centre)
+            self._rebuild_geometry()
+
+    def _refresh_loose(self, world) -> None:
+        """
+        Live tick: new steady loose markers. Rebuild when a cylinder's / box's
+        marker moved or was lost / found, or a start's / goal's moved;
+        otherwise only the guides change.
+        """
+        loose = [m.as_tuple() for m in world.loose_markers]
+        self._remember_body_markers(world.rigid_bodies)
+        if len(loose) == len(self._loose) and all(
+                nearest(p, self._loose, 0.005) is not None for p in loose):
+            return                                           # the same markers
+        self._loose = loose
+        changed = False
+        for name, spec in self._primitives.items():
+            m = nearest(spec.centre, loose, FOLLOW_M)
+            if (m is not None) != self._primitive_seen.get(name, False) or (
+                    m is not None and np.hypot(m[0] - spec.centre[0], m[1] - spec.centre[1]) > 0.005):
+                changed = True
+        if changed or self._follow_points():
+            self._rebuild_geometry()
+        else:
+            self._update_guides()
 
     def _on_to_ceiling(self, on: bool):
-        """Shape panel: extend the selected obstacle (solid or frame) up to the ceiling."""
-        sel = self._selected_obstacle
-        if sel is None:
-            return
-        (self._to_ceiling.add if on else self._to_ceiling.discard)(sel)
+        """Shape / extend panel: extend the selected obstacles up to the ceiling."""
+        for name in self._selection:
+            (self._to_ceiling.add if on else self._to_ceiling.discard)(name)
         self._rebuild_geometry()
+
+    def _on_to_floor(self, on: bool):
+        """Shape / extend panel: extend the selected obstacles down to the floor."""
+        for name in self._selection:
+            if name in self._floor_auto:
+                self._to_floor[name] = on
+        self._rebuild_geometry()
+
+    def _floor_state(self, name: str) -> bool:
+        """Is it extended to the floor (chosen, else the default)?"""
+        hull = self._hulls.get(name)
+        return self._to_floor.get(name, self._floor_auto.get(name, False)) or bool(
+            hull and hull.to_floor)
 
     def _on_ceiling_edited(self, _value: float):
         self._ceiling_from_user = True
@@ -1310,15 +1577,19 @@ class MainWindow(QMainWindow):
             return
         z = self._placed.get(key, (0.0, 0.0, 0.0))[2]
         self._placed[key] = (float(point[0]), float(point[1]), z)
+        self._on_marker.discard(key)
         self._rebuild_geometry()
         self._set_status(f"{LABELS[key]} placed at ({point[0]:.2f}, {point[1]:.2f}) — "
                          "adjust it under Path planning.")
 
     def _on_clear_point(self, key: str):
+        self._on_marker.discard(key)
         if self._placed.pop(key, None) is not None:
             self._rebuild_geometry()
 
     def _on_point_edited(self, key: str, position: tuple):
+        if key in self._on_marker:                      # x, y follow the marker
+            position = (*self._placed[key][:2], position[2])
         if key in self._placed:
             self._placed[key] = tuple(position)
             self._rebuild_geometry()
@@ -1363,8 +1634,8 @@ class MainWindow(QMainWindow):
         self._set_status(f"Split {sel} into {len(names)} walls: {', '.join(names)}.")
 
     def _delete_selected_walls(self):
-        """Delete the selected walls (Properties → Delete, or the Delete key)."""
-        names = self._selected_walls()
+        """Delete the selected walls, cylinders, boxes (Properties → Delete, the Delete key)."""
+        names = self._selected_drawn()
         if not names or self._session is not None or self._recon_session is not None:
             return
         self._remove_walls(names)
@@ -1385,7 +1656,10 @@ class MainWindow(QMainWindow):
     def _remove_walls(self, names: list[str]):
         for name in names:
             self._walls.pop(name, None)
+            self._primitives.pop(name, None)
+            self._primitive_seen.pop(name, None)
             self._colours.pop(name, None)
+            self._to_ceiling.discard(name)
         self._selection = [n for n in self._selection if n not in names]
         if self._selected_obstacle in names:
             self._selected_obstacle = None
@@ -1428,7 +1702,8 @@ class MainWindow(QMainWindow):
         hull = self._hulls.pop(old_name)
         hull.name = new_name
         self._hulls[new_name] = hull
-        for d in (self._shapes, self._walls, self._colours):
+        for d in (self._shapes, self._walls, self._colours, self._primitives, self._to_floor,
+                  self._primitive_seen):
             if old_name in d:
                 d[new_name] = d.pop(old_name)
         if old_name in self._to_ceiling:
@@ -1481,7 +1756,8 @@ class MainWindow(QMainWindow):
         # Update poses in viewport without rebuilding hulls
         world = convert_frame(latest, z_up=self._radio_zup.isChecked())
         self._viewport.update_poses(world.rigid_bodies)
-        self._show_pins(planning_points(world.rigid_bodies, self._placed))
+        self._show_pins(planning_points(world.rigid_bodies, self._placed, self._on_marker))
+        self._refresh_loose(world)
 
     # ------------------------------------------------------------------
     # Export

@@ -138,13 +138,16 @@ class HullResult:
                vertices/faces are then all the pieces together.
     frame    : the FrameSpec it was built with, or None (a solid hull)
     extrude  : the ExtrudeSpec of an extruded floor outline, or None
+    primitive: the PrimitiveSpec of a cylinder / box on a loose marker
+               (geometry.primitive), or None
     wall     : the WallSpec / SlabSpec of a drawn virtual box (geometry.virtual),
                or None (built from markers)
     colour   : "#RRGGBB" chosen for it, or None (palette by order)
     opening  : a frame's opening — its corners (k, 3) in the body frame, in
                order around it — and its plane's normal (body frame)
     holes    : names of the gates whose openings were cut out of a drawn box
-    to_ceiling : a solid obstacle extended up to the ceiling
+    to_ceiling : extended up to the ceiling (geometry.virtual.extend_to_ceiling)
+    to_floor   : extended down to the floor (geometry.virtual.extend_to_floor)
     """
     vertices:        np.ndarray
     faces:           np.ndarray
@@ -154,11 +157,13 @@ class HullResult:
     parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
     frame:           FrameSpec | None = None
     extrude:         ExtrudeSpec | None = None
+    primitive:       object | None = None          # PrimitiveSpec
     wall:            object | None = None          # WallSpec | SlabSpec
     colour:          str | None = None
     opening:         tuple[np.ndarray, np.ndarray] | None = None
     holes:           list[str] = field(default_factory=list)
     to_ceiling:      bool = False
+    to_floor:        bool = False
 
     @property
     def virtual(self) -> bool:

@@ -28,7 +28,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ..geometry.transform import zup_stream_to_native
+from ..geometry.transform import zup_stream_position_to_native, zup_stream_to_native
+from ..loose_markers import StableMarkers
 from .types import CameraInfo, Frame, Marker, Quaternion, RigidBody, Vector3
 
 # The NatNet SDK files in this folder (NatNetClient.py, MoCapData.py,
@@ -181,6 +182,9 @@ class NatNetConnection:
         # Updated each frame via our MoCapData intercept
         self._labeled_markers: dict[int, list] = {}
         self._markers_lock = threading.Lock()
+        # Loose markers (model 0: in no rigid body) that have stayed still
+        self._stable_loose = StableMarkers()
+        self._loose_markers: list[tuple] = []
 
         # Body name registry: id → name  (from DataDescriptions)
         self._id_to_name: dict[int, str] = {}
@@ -419,8 +423,14 @@ class NatNetConnection:
                 new_markers[model_id] = []
             new_markers[model_id].append((lm.pos, lm.residual))
 
+        loose = {lm.id_num & 0xFFFF: tuple(lm.pos)
+                 for lm in mocap_data.labeled_marker_data.labeled_marker_list
+                 if lm.id_num >> 16 == 0}
+        stable = self._stable_loose.update(time.monotonic(), loose)
+
         with self._markers_lock:
             self._labeled_markers = new_markers
+            self._loose_markers = stable
 
     def _on_data_descriptions(self, data_descs) -> None:
         """
@@ -471,6 +481,9 @@ class NatNetConnection:
                 rb_snapshot = dict(self._rb_poses)
             with self._markers_lock:
                 marker_snapshot = dict(self._labeled_markers)
+                loose = [Vector3(*p) for p in self._loose_markers]
+            if self.stream_up_axis == "z":
+                loose = [zup_stream_position_to_native(v) for v in loose]
 
             rigid_bodies = []
             for body_id, (pos, rot, error, valid) in rb_snapshot.items():
@@ -512,6 +525,7 @@ class NatNetConnection:
                 rigid_bodies = rigid_bodies,
                 cameras      = [],
                 is_recording = meta.get("is_recording", False),
+                loose_markers = loose,
             )
         except Exception:
             logger.exception("Error building frame")
@@ -868,4 +882,5 @@ class MockNatNetConnection:
             timestamp    = 0.0,
             rigid_bodies = rigid_bodies,
             cameras      = cameras,
+            loose_markers = [Vector3(*p) for p in self._data.get("loose_markers", [])],
         )

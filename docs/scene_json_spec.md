@@ -101,6 +101,23 @@ prism (convex). `session_height` says whether it used the session's height
 — `extrude_height_m` at the top level — rather than one of its own. With
 `"to_ceiling": true` it was raised to the ceiling.
 
+## Cylinders and boxes on a loose marker (`shape`)
+
+A static obstacle placed on a single loose marker (version 1.3):
+
+```json
+"shape": {"type": "cylinder", "marker": [1.0, 2.0], "radius": 0.2,
+          "height": 0.8, "session_height": true}
+"shape": {"type": "box", "marker": [-1.0, 0.5], "width": 0.6, "depth": 0.3,
+          "yaw_deg": 30.0, "height": 0.4, "session_height": false}
+```
+
+It stands from the floor up to `height`, centred on its marker's (x, y):
+a cylinder of `radius` (its STL is a 32-sided prism), or a box of `width`
+× `depth` (along its own x and y) turned `yaw_deg` around z. Its pose is
+the centre of that shape, and its `marker_count` is 1. Read the STL like
+any model, or build a native cylinder / box from these values.
+
 ## Colours and virtual walls (`color`, `"type": "virtual"`)
 
 Every model has a `color` (`"#RRGGBB"`), chosen in the tool or given by the
@@ -144,16 +161,21 @@ segment).
 
 The start and goal for path planning, world frame, metres; either may be
 missing, and `planning` is `null` when there are none. `source` is
-`tracked` (a rigid body named Start / Goal in Motive) or `placed` (clicked
-in the tool). Position only: x and y matter most; use your own height if z
+`tracked` (a rigid body named Start / Goal in Motive), `placed` (clicked
+in the tool) or `marker` (on a single loose marker: x and y are the
+marker's, z was set in the tool; a fixed point, not followed live). Position only: x and y matter most; use your own height if z
 does not suit your robot. They are not models: no STL, never obstacles.
 
-## Ceiling (`ceiling_m`, `to_ceiling`)
+## Ceiling and floor (`ceiling_m`, `to_ceiling`, `to_floor`)
 
 `ceiling_m` (top level) is the room's ceiling height in metres, or `null`. A
 model with `"to_ceiling": true` is a solid obstacle whose top was raised to
 the ceiling when it was exported (its STL includes the raised part; for a
 frame, each bar not below its opening is raised, so the opening stays free).
+
+`"to_floor": true` likewise: its bottom was lowered to the floor (z = 0) —
+the STL includes it; for a frame, each bar not above its opening. Absent
+when the obstacle already reached the floor.
 
 ## The `boundary` object
 

@@ -11,6 +11,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from scipy.spatial.transform import Rotation
 
 QtWidgets = pytest.importorskip("PyQt6.QtWidgets")
 
@@ -809,3 +810,223 @@ def test_extruded_outline_session_height_and_override(win, tmp_path):
     assert scene["extrude_height_m"] == 0.9
     model = next(m for m in scene["models"] if m["name"] == "ramp_a")
     assert model["shape"]["type"] == "extruded" and model["to_ceiling"]
+
+
+# ---------------------------------------------------------------------------
+# Loose markers: guides, cylinders and boxes
+# ---------------------------------------------------------------------------
+
+_GUIDES = [(-1.5, 1.5, 0.01), (-0.5, 1.5, 0.01), (2.0, -1.5, 0.01)]     # in the mock scene
+
+
+def test_guides_cylinder_box_and_delete(win, tmp_path):
+    win._act_mock.trigger()
+    assert win._guides == _GUIDES and win._viewport._guides == _GUIDES   # 3 of 6 loose markers
+    win._viewport.guide_clicked.emit(_GUIDES[2])                 # click on one
+    assert win._selected_guide == _GUIDES[2]
+    assert win._props_stack.currentWidget() is win._guide_panel
+    assert not win._properties.isHidden() and win._colour_row.isHidden()
+
+    win._guide_panel.make_requested.emit("cylinder")
+    assert win._selected_obstacle == "cylinder_1" and win._selected_guide is None
+    assert win._guides == _GUIDES[:2]                            # taken: no longer a guide
+    panel = win._primitive_panel
+    assert win._props_stack.currentWidget() is panel and not win._colour_row.isHidden()
+    assert "seen" in panel._marker.text() and not panel._form.isRowVisible(panel._width)
+    panel._radius.setValue(25)
+    hull = win._hulls["cylinder_1"]
+    assert hull.dimensions[:2] == pytest.approx((0.5, 0.5), abs=0.01)
+    assert _top(win, "cylinder_1") == pytest.approx(1.0)          # the session's height
+    row = win._obstacle_table._name_to_row["cylinder_1"]
+    assert win._obstacle_table.item(row, 0).text() == "○"
+    assert win._obstacle_table.item(row, 2).text() == "1"
+
+    win._viewport.guide_clicked.emit(_GUIDES[0])
+    win._guide_panel.make_requested.emit("box")
+    panel._kind.setCurrentIndex(panel._kind.findData("box"))     # (already a box)
+    assert panel._form.isRowVisible(panel._yaw)
+    panel._yaw.setValue(45)
+    panel._use_session.setChecked(False)
+    panel._height.setValue(0.4)
+    assert win._primitives["box_1"].yaw_deg == 45 and win._primitives["box_1"].height == 0.4
+    assert win._primitives["box_1"].centre == (-1.5, 1.5)        # still on its marker
+    panel._to_ceiling.setChecked(True)
+    assert _top(win, "box_1") == pytest.approx(3.1)
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    d = win.export_to(ExportOptions(tmp_path, name="p", add_time=False))
+    import json
+    models = {m["name"]: m for m in json.loads((d / "scene.json").read_text())["models"]}
+    assert models["cylinder_1"]["shape"]["radius"] == 0.25
+    assert models["box_1"]["shape"]["type"] == "box" and models["box_1"]["to_ceiling"]
+
+    win._obstacle_table.select_names(["cylinder_1", "box_1"])
+    win._obstacle_table.delete_pressed.emit()                    # the Delete key
+    assert win._primitives == {} and win._guides == _GUIDES      # guides again
+
+
+def test_wall_points_snap_to_guides(win):
+    win._act_mock.trigger()
+    _draw_wall(win, (-1.47, 1.53), (-0.52, 1.46))               # near the two guides
+    assert win._walls["wall_1"].points == ((-1.5, 1.5), (-0.5, 1.5))
+    assert [g[:2] for g in win._guides] == [(2.0, -1.5)]          # used ones are hidden
+    win._remove_walls(["wall_1"])
+    assert len(win._guides) == 3                                  # and back with the wall gone
+    win._chk_guides.setChecked(False)                             # hidden: no snapping
+    _draw_wall(win, (-1.47, 1.53), (-0.52, 1.46))
+    assert win._walls["wall_1"].points == ((-1.47, 1.53), (-0.52, 1.46))
+
+
+def test_clicking_elsewhere_or_the_table_drops_the_guide(win):
+    win._act_mock.trigger()
+    win._viewport.guide_clicked.emit(_GUIDES[0])
+    win._viewport.guide_clicked.emit(None)                        # the floor, no guide
+    assert win._selected_guide is None and not win._props_hint.isHidden()
+    win._viewport.guide_clicked.emit(_GUIDES[0])
+    win._obstacle_table.select_by_name("ramp_a")
+    assert win._selected_guide is None and win._props_stack.currentWidget() is win._shape_panel
+
+
+def test_cylinder_follows_its_marker_and_reconstructs(win, tmp_path):
+    from obstacle_builder.geometry.transform import convert_frame
+    from obstacle_builder.natnet.types import Vector3
+    win._act_mock.trigger()
+    win._viewport.guide_clicked.emit(_GUIDES[2])
+    win._guide_panel.make_requested.emit("cylinder")
+    frame = win._client.latest_frame                               # the marker moves 2 cm
+    frame.loose_markers[2] = Vector3(2.02, 0.01, 1.5)              # (native Y-up)
+    win._refresh_loose(convert_frame(frame))
+    assert win._primitives["cylinder_1"].centre == pytest.approx((2.02, -1.5))
+    frame.loose_markers[2] = Vector3(9.0, 0.01, 9.0)               # gone (far away)
+    win._refresh_loose(convert_frame(frame))
+    assert not win._primitive_seen["cylinder_1"]
+    assert win._primitives["cylinder_1"].centre == pytest.approx((2.02, -1.5))   # kept
+    frame.loose_markers[2] = Vector3(2.0, 0.01, 1.5)               # back
+    win._refresh_loose(convert_frame(frame))
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    d = win.export_to(ExportOptions(tmp_path, name="r", add_time=False))
+    assert win.start_reconstruction(d)
+    assert win._recon_targets["cylinder_1"].on_marker
+    assert win._placements["cylinder_1"].state.value == "placed"
+    assert win._recon_summary.text() == "All 6 in place"          # 3 obstacles, start, goal, it
+
+
+def test_start_on_a_marker_follows_it_and_reconstructs(win, tmp_path):
+    import json
+
+    from obstacle_builder.geometry.transform import convert_frame
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    from obstacle_builder.natnet.types import Vector3
+    win._act_mock.trigger()
+    win._viewport.guide_clicked.emit(_GUIDES[2])
+    win._guide_panel.point_requested.emit("start")                 # Start, on the marker
+    assert win._planning["start"].source == "marker"
+    assert win._planning["start"].position[:2] == (2.0, -1.5)
+    assert win._guides == _GUIDES[:2] and win._selected_guide is None
+    row = win._planning_panel._rows["start"]
+    assert row["status"].text() == "on a marker"
+    assert [s.isEnabled() for s in row["spins"]] == [False, False, True]   # z only
+    row["spins"][2].setValue(0.5)
+    assert win._planning["start"].position == pytest.approx((2.0, -1.5, 0.5))
+
+    frame = win._client.latest_frame                               # the marker moves 2 cm
+    frame.loose_markers[2] = Vector3(2.02, 0.01, 1.5)              # (native Y-up)
+    win._refresh_loose(convert_frame(frame))
+    assert win._planning["start"].position == pytest.approx((2.02, -1.5, 0.5))
+    frame.loose_markers[2] = Vector3(2.0, 0.01, 1.5)               # back
+    win._refresh_loose(convert_frame(frame))
+
+    d = win.export_to(ExportOptions(tmp_path, name="s", add_time=False))
+    saved = json.loads((d / "scene.json").read_text())["planning"]["start"]
+    assert saved["source"] == "marker"
+    assert win.start_reconstruction(d)
+    assert win._recon_targets["Start"].on_marker
+    assert win._placements["Start"].state.value == "placed"
+    assert win._recon_summary.text() == "All 5 in place"          # 3 obstacles, start, goal
+
+
+def test_placing_or_clearing_the_start_leaves_the_marker(win):
+    win._act_mock.trigger()
+    win._viewport.guide_clicked.emit(_GUIDES[2])
+    win._guide_panel.point_requested.emit("start")
+    win._planning_panel.clear_requested.emit("start")              # Clear: back to tracked
+    assert win._planning["start"].source == "tracked" and win._guides == _GUIDES
+    win._viewport.guide_clicked.emit(_GUIDES[2])
+    win._guide_panel.point_requested.emit("goal")
+    win._placing = "goal"
+    win._on_floor_point((0.3, 0.4, 0.0))                           # Place: on the floor
+    assert win._planning["goal"].source == "placed" and win._guides == _GUIDES
+
+
+# ---------------------------------------------------------------------------
+# Extend to floor
+# ---------------------------------------------------------------------------
+
+def _lift(win, name, dz):
+    """Raise a mock obstacle (its pose and markers) by dz."""
+    from dataclasses import replace as _replace
+
+    from obstacle_builder.natnet.types import Vector3
+    bodies = win._world_frame.rigid_bodies
+    i = next(k for k, b in enumerate(bodies) if b.name == name)
+    b = bodies[i]
+    up = lambda v: Vector3(v.x, v.y, v.z + dz)
+    bodies[i] = _replace(b, position=up(b.position),
+                         markers=[_replace(m, position=up(m.position)) for m in b.markers])
+
+
+def _bottom(win, name):
+    body = next(b for b in win._current_bodies() if b.name == name)
+    world = (Rotation.from_quat(body.orientation.as_tuple()).apply(win._hulls[name].vertices)
+             + body.position.as_tuple())
+    return world[:, 2].min()
+
+
+def test_extend_to_floor_by_default_and_by_choice(win, tmp_path):
+    import json
+
+    from PyQt6.QtCore import Qt
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    win._act_mock.trigger()
+    _lift(win, "pillar_1", 0.03)                                  # markers 3 cm up: on the floor
+    _lift(win, "ramp_a", 0.20)                                    # 20 cm up: not
+    win._rebuild_geometry()
+    assert _bottom(win, "pillar_1") == pytest.approx(0.0) and win._hulls["pillar_1"].to_floor
+    assert _bottom(win, "ramp_a") == pytest.approx(0.20) and not win._hulls["ramp_a"].to_floor
+
+    win._obstacle_table.select_by_name("pillar_1")
+    panel = win._shape_panel
+    assert panel._to_floor.isChecked() and panel._to_floor.text() == "Extend to floor (auto)"
+    panel._to_floor.setChecked(False)                             # chosen: off
+    assert _bottom(win, "pillar_1") == pytest.approx(0.03)
+    assert panel._to_floor.text() == "Extend to floor"
+
+    win._obstacle_table.select_by_name("ramp_a")
+    assert not panel._to_floor.isChecked()
+    panel._to_floor.setChecked(True)                              # chosen: on
+    assert _bottom(win, "ramp_a") == pytest.approx(0.0)
+
+    win._obstacle_table.select_names(["pillar_1", "ramp_a"])      # several: on / off for all
+    ext = win._extend_panel
+    assert win._props_stack.currentWidget() is ext
+    assert ext._to_floor.checkState() == Qt.CheckState.PartiallyChecked
+    ext._to_floor.click()                                         # mixed → all on
+    assert win._hulls["pillar_1"].to_floor and win._hulls["ramp_a"].to_floor
+    ext._to_ceiling.click()
+    assert win._hulls["pillar_1"].to_ceiling and win._hulls["ramp_a"].to_ceiling
+
+    d = win.export_to(ExportOptions(tmp_path, name="f", add_time=False))
+    models = {m["name"]: m for m in json.loads((d / "scene.json").read_text())["models"]}
+    assert models["ramp_a"]["to_floor"] and models["ramp_a"]["to_ceiling"]
+    assert "to_floor" not in models["wall_left"]                  # on the floor: unchanged
+    from obstacle_builder.scene.scene_writer import load_session
+    assert load_session(d).hulls["ramp_a"].to_floor
+
+
+def test_an_outline_has_no_extend_to_floor(win):
+    win._act_mock.trigger()
+    win._obstacle_table.select_by_name("ramp_a")
+    win._shape_panel._extruded.setChecked(True)
+    assert win._shape_panel._to_floor.isHidden()

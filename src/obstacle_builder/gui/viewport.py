@@ -12,6 +12,8 @@ Renders:
     the loop, Backspace drops the last point; emits floor_path_picked(points,
     closed). With points=1 (placing a start / goal), one click:
     floor_point_picked(point)
+  - Guides (set_guides): loose markers on the floor, as small rings; a
+    click on one emits guide_clicked(point); drawing a wall snaps to them
   - Pins (set_pins): the start and goal for path planning — a pole from
     the floor to the point, a dot and a ring; dashed for a target
   - Reconstruction (set_targets): each obstacle's saved pose as a ghost
@@ -111,6 +113,8 @@ def _pan_step(dx: float, dy: float, azimuth_deg: float, scale: float) -> tuple[f
 
 _FOV_Y_DEG = 45.0     # gluPerspective in resizeGL
 _CLOSE_LOOP_M = 0.10  # a click this near the first point closes the wall
+_SNAP_M       = 0.08  # a click this near a guide lands on it
+_GUIDE_RGB    = (0.35, 0.85, 0.95)
 
 
 def floor_point(mx: float, my: float, width: int, height: int, *, azimuth: float,
@@ -151,6 +155,7 @@ class Viewport3D(QOpenGLWidget):
     floor_path_picked    = pyqtSignal(list, bool)     # [(x, y), …], closed
     floor_point_picked   = pyqtSignal(tuple)          # (x, y)
     floor_pick_cancelled = pyqtSignal()
+    guide_clicked        = pyqtSignal(object)         # (x, y, z) of a guide, or None (elsewhere)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -196,6 +201,11 @@ class Viewport3D(QOpenGLWidget):
         # Floor picking (drawing a wall): off, or the points clicked so far
         self._picking = False
         self._pick_points = 0                     # 0: a wall's points; 1: one point
+
+        # Guides: loose markers on the floor (world); the selected one
+        self._guides: list[tuple] = []
+        self._show_guides = True
+        self._selected_guide: tuple | None = None
 
         # Pins: name → (position (x, y, z), rgb, ghost) — start / goal
         self._pins: dict[str, tuple] = {}
@@ -325,6 +335,9 @@ class Viewport3D(QOpenGLWidget):
                           distance=self._distance, pan=(self._pan_x, self._pan_y))
         if hit is None:
             return None
+        guide = self._guide_near(hit)
+        if guide is not None:                       # on a guide: exactly there
+            return round(guide[0], 4), round(guide[1], 4)
         x, y = round(hit[0], 2), round(hit[1], 2)
         if straight and self._pick_path:
             sx, sy = self._pick_path[-1]
@@ -333,6 +346,57 @@ class Viewport3D(QOpenGLWidget):
             else:
                 x = sx
         return x, y
+
+    # ------------------------------------------------------------------
+    # Guides (loose markers on the floor)
+    # ------------------------------------------------------------------
+
+    def set_guides(self, points: list[tuple], selected: tuple | None = None):
+        """Loose markers to show (world (x, y, z)), and the selected one."""
+        self._guides = [tuple(p) for p in points]
+        self._selected_guide = selected
+        self.update()
+
+    def set_guides_visible(self, visible: bool):
+        self._show_guides = visible
+        self.update()
+
+    def _guide_near(self, point) -> tuple | None:
+        if not self._show_guides or not self._guides:
+            return None
+        g = min(self._guides, key=lambda q: math.hypot(q[0] - point[0], q[1] - point[1]))
+        return g if math.hypot(g[0] - point[0], g[1] - point[1]) <= _SNAP_M else None
+
+    def _guide_click(self, pos: QPoint):
+        hit = floor_point(pos.x(), pos.y(), self.width(), self.height(),
+                          azimuth=self._azimuth, elevation=self._elevation,
+                          distance=self._distance, pan=(self._pan_x, self._pan_y))
+        self.guide_clicked.emit(self._guide_near(hit) if hit is not None else None)
+
+    def _draw_guides(self):
+        if not self._show_guides or not self._guides:
+            return
+        glDisable(GL_DEPTH_TEST)
+        glPointSize(7.0)
+        glColor4f(*_GUIDE_RGB, 1.0)
+        glBegin(GL_POINTS)
+        for x, y, _ in self._guides:
+            glVertex3f(x, y, 0.0)
+        glEnd()
+        glLineWidth(1.5)
+        for g in self._guides:
+            selected = self._selected_guide is not None and \
+                math.hypot(g[0] - self._selected_guide[0], g[1] - self._selected_guide[1]) < 1e-3
+            hover = self._picking and self._pick_hover is not None and \
+                math.hypot(g[0] - self._pick_hover[0], g[1] - self._pick_hover[1]) < 1e-3
+            r = 0.09 if selected or hover else 0.05
+            glColor4f(*((1.0, 1.0, 1.0) if selected else _GUIDE_RGB), 0.9)
+            glBegin(GL_LINE_LOOP)
+            for k in range(20):
+                a = 2 * math.pi * k / 20
+                glVertex3f(g[0] + r * math.cos(a), g[1] + r * math.sin(a), 0.0)
+            glEnd()
+        glEnable(GL_DEPTH_TEST)
 
     def _closes_loop(self, point) -> bool:
         """A click on (near) the first point, with 3+ points: closes the wall."""
@@ -461,6 +525,8 @@ class Viewport3D(QOpenGLWidget):
         self._fixed_poses.clear()
         self._pins.clear()
         self._pin_guides.clear()
+        self._guides = []
+        self._selected_guide = None
         self.update()
 
     # ------------------------------------------------------------------
@@ -518,6 +584,7 @@ class Viewport3D(QOpenGLWidget):
                 self._draw_guide(hull, colour, self._poses[name], self._targets[name])
 
         self._draw_pins()
+        self._draw_guides()
         if self._picking:
             self._draw_pick_preview()
 
@@ -822,6 +889,10 @@ class Viewport3D(QOpenGLWidget):
                 and (event.pos() - self._press_pos).manhattanLength() < 5):
             straight = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self._pick_click(event.pos(), straight)
+        elif (not self._picking and event.button() == Qt.MouseButton.LeftButton
+                and self._press_pos is not None and self._guides and self._show_guides
+                and (event.pos() - self._press_pos).manhattanLength() < 5):
+            self._guide_click(event.pos())                  # a click (not a pan) on a guide?
         self._last_mouse = None
         self._press_pos  = None
         self._mouse_btn  = None

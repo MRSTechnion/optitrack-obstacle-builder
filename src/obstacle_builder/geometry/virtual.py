@@ -409,48 +409,78 @@ def extend_to_ceiling(hull: HullResult, body: RigidBody, ceiling: float) -> Hull
     bar) stay as they are: raising them would fill the opening. Unchanged if
     it already reaches the ceiling, or is a drawn wall.
     """
+    return _extend(hull, body, ceiling, up=True)
+
+
+ON_FLOOR_M = 0.05     # lowest marker this near the floor: it stands on it
+
+
+def stands_on_floor(body: RigidBody, floor: float = 0.0) -> bool:
+    """
+    Does the obstacle stand on the floor — its lowest marker (world Z) within
+    ON_FLOOR_M of it? Then it is extended to the floor by default: the gap
+    under it is only the markers' own height.
+    """
+    zs = [p[2] for p in body.marker_positions]
+    return bool(zs) and min(zs) - floor <= ON_FLOOR_M
+
+
+def extend_to_floor(hull: HullResult, body: RigidBody, floor: float = 0.0) -> HullResult:
+    """
+    The obstacle lowered to the floor (world Z = `floor`) — the mirror of
+    extend_to_ceiling: a solid obstacle reaches down to the floor (markers
+    have some height, so a hull through their centres floats a little); a
+    vertical gate is closed below its bottom bar (its legs), a horizontal one
+    gets a skirt down from its rim. A frame's bars with the opening below
+    them (e.g. a gate's top bar) stay as they are. Unchanged if it already
+    reaches the floor, or is a drawn wall.
+    """
+    return _extend(hull, body, floor, up=False)
+
+
+def _extend(hull: HullResult, body: RigidBody, z: float, up: bool) -> HullResult:
+    """Each convex piece stretched (world Z) up to / down to height z."""
     if hull.virtual:
         return hull
     rot = Rotation.from_quat(body.orientation.as_tuple())
     pos = np.asarray(body.position.as_tuple())
-    if (rot.apply(hull.vertices) + pos)[:, 2].max() >= ceiling - 1e-6:
+    heights = (rot.apply(hull.vertices) + pos)[:, 2]
+    if (heights.max() >= z - 1e-6) if up else (heights.min() <= z + 1e-6):
         return hull
 
-    def lift(vertices):
+    def stretch(vertices):
         world = rot.apply(vertices) + pos
-        raised = world.copy()
-        raised[:, 2] = np.maximum(raised[:, 2], ceiling)
-        local = rot.inv().apply(np.vstack([world, raised]) - pos)
+        moved = world.copy()
+        moved[:, 2] = np.maximum(moved[:, 2], z) if up else np.minimum(moved[:, 2], z)
+        local = rot.inv().apply(np.vstack([world, moved]) - pos)
         ch = ConvexHull(local)
         return _extract_hull_mesh(local, ch), float(ch.volume)
 
-    faces_down = _bars_facing_down(hull, rot)
-    lifted = [((v, f), float(ConvexHull(v).volume)) if down else lift(v)
-              for (v, f), down in zip(hull.convex_parts, faces_down, strict=True)]
-    parts = [mesh for mesh, _ in lifted]
+    # Bars whose outside faces away from z: stretching them would fill the opening
+    keep = _bars_facing(hull, rot, down=up)
+    stretched = [((v, f), float(ConvexHull(v).volume)) if k else stretch(v)
+                 for (v, f), k in zip(hull.convex_parts, keep, strict=True)]
+    parts = [mesh for mesh, _ in stretched]
     vertices = np.vstack([v for v, _ in parts])
     offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
     faces = np.vstack([f + o for (_, f), o in zip(parts, offsets, strict=True)])
-    return HullResult(
+    return replace(
+        hull,
         vertices        = vertices,
         faces           = faces,
-        volume          = float(sum(v for _, v in lifted)),
+        volume          = float(sum(v for _, v in stretched)),
         centroid_offset = vertices.mean(axis=0),
-        name            = hull.name,
         parts           = parts if hull.parts else None,     # a solid stays one convex piece
-        frame           = hull.frame,
-        extrude         = hull.extrude,
-        colour          = hull.colour,
-        opening         = hull.opening,
-        to_ceiling      = True,
+        **({"to_ceiling": True} if up else {"to_floor": True}),
     )
 
 
-def _bars_facing_down(hull: HullResult, rot: Rotation) -> list[bool]:
+def _bars_facing(hull: HullResult, rot: Rotation, down: bool) -> list[bool]:
     """
     For each convex piece: is it a frame bar whose outside faces down (the
-    opening is above it)? Its side of the opening is the side nearest to it;
-    outside is away from the opening's centre, in the frame's plane.
+    opening is above it) — or up, with down=False? Its side of the opening
+    is the side nearest to it; outside is away from the opening's centre,
+    in the frame's plane.
     """
     if hull.opening is None:
         return [False] * len(hull.convex_parts)
@@ -472,7 +502,7 @@ def _bars_facing_down(hull: HullResult, rot: Rotation) -> list[bool]:
         if np.dot(outward, (a + b) / 2 - centre) < 0:
             outward = -outward
         outward = rot.apply(outward / max(np.linalg.norm(outward), 1e-12))
-        out.append(outward[2] < -1e-3)
+        out.append(outward[2] < -1e-3 if down else outward[2] > 1e-3)
     return out
 
 

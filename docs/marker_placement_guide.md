@@ -29,9 +29,12 @@ surface. A marker's centre sits about its own height off the surface it
 is mounted on (roughly 1–2 cm for common markers on a base), so the hull
 is within about that much of the real object, and:
 
-- **Obstacles float slightly above the floor.** The lowest markers are
-  never at floor level, so the bottom of the hull is a little above
-  `z = 0`.
+- **Obstacles would float slightly above the floor.** The lowest markers
+  are never at floor level, so the bottom of the hull is a little above
+  `z = 0`. The tool extends an obstacle down to the floor (*Extend to
+  floor*) by default when its lowest marker is within 5 cm of it; for an
+  obstacle that really is off the floor, keep its lowest markers higher
+  than that, or untick it.
 - **Faces with markers are pushed out** by the marker height, and **corners
   without a marker are cut off**.
 
@@ -97,6 +100,19 @@ A rigid body whose markers all lie on the floor is extruded automatically;
 an obstacle with real height should have markers at its top as well (and
 is built as a solid).
 
+## Single markers: cylinders, boxes and guides (static only)
+
+For a static round or rectangular obstacle, one marker on the floor at the
+centre of its footprint is enough: in the tool, click it (a guide) and make
+it a **Cylinder** or a **Box**, then set its size. Nothing is defined in
+Motive — a single marker cannot be a rigid body there. Markers laid on the
+floor along a planned wall work as **guides** for drawing it.
+
+- Keep them **on the floor** (below 10 cm) and **away from rigid bodies**
+  (more than 3 cm from their markers, outside their outlines).
+- Use them only for things that stay put. Anything a robot may push or
+  move should be a rigid body, so it is tracked with its orientation.
+
 ## Defining the rigid body in Motive
 
 1. Place the obstacle in the capture area with markers attached.
@@ -114,6 +130,12 @@ rigid body named **Start** or **Goal**. The tool uses only its position
 (the rigid body's pivot): put the pivot where the robot should start or
 end, e.g. at the plate's centre. For a drone, raise the plate on a stand to
 give the height, or set z in the app.
+
+A single loose marker on the floor can also mark the start or goal (click
+its guide, then **Start** or **Goal**). The plate is more reliable: a rigid
+body is known by its name and followed live, while a single marker is known
+only by its position — keep it well away from other loose markers, and use
+it only for a start or goal that does not move.
 
 ## Interest area markers (optional)
 

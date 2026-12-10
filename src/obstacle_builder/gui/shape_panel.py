@@ -12,14 +12,18 @@ Only the rows of the chosen shape are shown. Sits under the obstacle
 table, so the 3D view stays visible; every change is applied at once
 (spec_changed).
 
+ExtendPanel: for several obstacles selected at once — only Extend to floor
+and Extend to ceiling (ticked, unticked or mixed).
+
 Signals:
     spec_changed(spec: FrameSpec | ExtrudeSpec | SOLID)
     ceiling_changed(on: bool)            — extend its top to the ceiling
+    floor_changed(on: bool)              — extend its bottom to the floor
 """
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -32,12 +36,22 @@ from PyQt6.QtWidgets import (
 )
 
 from ..geometry.hull import DEFAULT_EXTRUDE_HEIGHT_M, SOLID, ExtrudeSpec, FrameSpec
+from ..geometry.virtual import ON_FLOOR_M
+
+_CEILING_TIP = ("Raise it up to the ceiling (Room boundary → Ceiling), so planners\n"
+                "cannot pass over it. A gate keeps its opening: a standing gate is\n"
+                "closed above its top bar, a lying one gets a chimney up from its rim.")
+_FLOOR_TIP = ("Lower it down to the floor, so it does not float (markers have some\n"
+              f"height). On by default when its lowest marker is within {ON_FLOOR_M * 100:.0f} cm\n"
+              "of the floor (auto). A gate keeps its opening: a standing gate gets\n"
+              "legs below its bottom bar, a lying one a skirt down from its rim.")
 
 
 class ShapePanel(QWidget):
 
     spec_changed    = pyqtSignal(object)    # FrameSpec | ExtrudeSpec | SOLID
     ceiling_changed = pyqtSignal(bool)
+    floor_changed   = pyqtSignal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -69,12 +83,19 @@ class ShapePanel(QWidget):
         form.addRow(kind)
 
         self._to_ceiling = QCheckBox("Extend to ceiling")
-        self._to_ceiling.setToolTip(
-            "Raise it up to the ceiling (Room boundary → Ceiling), so planners\n"
-            "cannot pass over it. A gate keeps its opening: a standing gate is\n"
-            "closed above its top bar, a lying one gets a chimney up from its rim.")
+        self._to_ceiling.setToolTip(_CEILING_TIP)
         self._to_ceiling.toggled.connect(self._ceiling_toggled)
-        form.addRow(self._to_ceiling)
+        self._to_floor = QCheckBox("Extend to floor")
+        self._to_floor.setToolTip(_FLOOR_TIP)
+        self._to_floor.toggled.connect(self.floor_changed.emit)
+        extend = QHBoxLayout()
+        extend.setContentsMargins(0, 0, 0, 0)
+        extend.addWidget(self._to_floor)
+        extend.addWidget(self._to_ceiling)
+        extend.addStretch()
+        self._extend_row = QWidget()
+        self._extend_row.setLayout(extend)
+        form.addRow(self._extend_row)
 
         # Extruded: its height, or the session's
         self._height = QDoubleSpinBox()
@@ -147,18 +168,24 @@ class ShapePanel(QWidget):
         return spin
 
     def show_spec(self, spec, to_ceiling: bool = False, horizontal: bool = False,
-                  session_height: float = DEFAULT_EXTRUDE_HEIGHT_M):
+                  session_height: float = DEFAULT_EXTRUDE_HEIGHT_M,
+                  to_floor: bool = False, floor_auto: bool = False):
         """
         Show an obstacle's shape (no signals): a FrameSpec, an ExtrudeSpec,
         or SOLID / None. The other shapes keep their last values.
         horizontal: a flat frame — it has no bottom to leave open.
         session_height: shown for an outline that uses the session's height.
+        floor_auto: to_floor is the default (not chosen) — says "(auto)".
         """
         self._horizontal = horizontal
         self._session_height = session_height
         self._to_ceiling.blockSignals(True)
         self._to_ceiling.setChecked(to_ceiling)
         self._to_ceiling.blockSignals(False)
+        self._to_floor.blockSignals(True)
+        self._to_floor.setChecked(to_floor)
+        self._to_floor.setText("Extend to floor (auto)" if floor_auto else "Extend to floor")
+        self._to_floor.blockSignals(False)
         for w in self._inputs:
             w.blockSignals(True)
         if isinstance(spec, FrameSpec):
@@ -198,6 +225,7 @@ class ShapePanel(QWidget):
         for w in (self._width, self._depth, self._markers_on, self._checks_row):
             self._form.setRowVisible(w, frame)
         self._form.setRowVisible(self._height_row, extruded)
+        self._to_floor.setVisible(not extruded)                # an outline starts on the floor
         self._flip.setEnabled(bool(self._markers_on.currentData()))
         self._open.setEnabled(not self._horizontal)
         self._open.setToolTip("A horizontal frame has no bottom side" if self._horizontal else
@@ -217,3 +245,44 @@ class ShapePanel(QWidget):
     def _changed(self, *_):
         self._sync()
         self.spec_changed.emit(self.spec())
+
+
+class ExtendPanel(QWidget):
+    """Several obstacles selected: extend them all to the floor / ceiling."""
+
+    ceiling_changed = pyqtSignal(bool)
+    floor_changed   = pyqtSignal(bool)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 0, 0, 4)
+        self._to_floor = QCheckBox("Extend to floor")
+        self._to_floor.setToolTip(_FLOOR_TIP)
+        self._to_ceiling = QCheckBox("Extend to ceiling")
+        self._to_ceiling.setToolTip(_CEILING_TIP)
+        for box, signal in ((self._to_floor, self.floor_changed),
+                            (self._to_ceiling, self.ceiling_changed)):
+            box.clicked.connect(lambda _c=False, b=box, s=signal: self._clicked(b, s))
+            row.addWidget(box)
+        row.addStretch()
+
+    def show_states(self, floor: list[bool], ceiling: list[bool]):
+        """
+        Each obstacle's to-floor / to-ceiling (no signals); mixed shows as
+        partly ticked. An empty `floor` (none can be lowered) disables it.
+        """
+        for box, states in ((self._to_floor, floor), (self._to_ceiling, ceiling)):
+            box.blockSignals(True)
+            box.setTristate(len(set(states)) > 1)
+            box.setCheckState(Qt.CheckState.PartiallyChecked if len(set(states)) > 1 else
+                              Qt.CheckState.Checked if any(states) else Qt.CheckState.Unchecked)
+            box.setEnabled(bool(states))
+            box.blockSignals(False)
+
+    @staticmethod
+    def _clicked(box: QCheckBox, signal):
+        on = box.checkState() != Qt.CheckState.Unchecked     # mixed → all on
+        box.setTristate(False)
+        box.setChecked(on)
+        signal.emit(on)

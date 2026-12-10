@@ -12,7 +12,10 @@ name, and each one is:
                  added since): it should not be there
 
 The start and goal for path planning (planning.py), when they were tracked
-at export, are targets too — by position only (they are points).
+at export, are targets too — by position only (they are points). So are
+cylinders and boxes on a loose marker (geometry.primitive), and a start or
+goal on one: matched to the loose marker nearest their saved one (within
+SEARCH_M), seen from above.
 
 Distances are measured at the centre of the obstacle's hull, not at the
 rigid body's pivot, so "move 12 cm" is about the object itself. The saved
@@ -25,17 +28,18 @@ No Qt here: the GUI and scripts use the same functions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .natnet.types import RigidBody
-from .planning import LABELS, POINTS, is_reserved
+from .natnet.types import RigidBody, Vector3
+from .planning import LABELS, MARKER, POINTS, TRACKED, is_reserved
 from .scene.scene_writer import LoadedSession
 
 POSITION_TOL_M = 0.02     # default: 2 cm
+SEARCH_M       = 0.50     # a loose marker this near is a cylinder's / box's
 ANGLE_TOL_DEG  = 2.0      # default: 2°
 
 
@@ -54,6 +58,7 @@ class Target:
     orientation: tuple[float, float, float, float]      # qx, qy, qz, qw
     centre:      np.ndarray                              # hull centre, body frame
     position_only: bool = False                         # a point (start / goal): no angle
+    on_marker:   bool = False                            # on a loose marker (cylinder, box, point)
 
     def centre_world(self, position=None, orientation=None) -> np.ndarray:
         """The hull centre in the world, at the saved pose or the given one."""
@@ -88,13 +93,19 @@ def targets_from_session(session: LoadedSession) -> dict[str, Target]:
             centre      = np.asarray(session.hulls[body.name].vertices, dtype=float).mean(axis=0),
         )
         for body in session.bodies
-        if not session.hulls[body.name].virtual
+        if not session.hulls[body.name].virtual and session.hulls[body.name].primitive is None
     }
+    for body in session.bodies:                         # cylinders / boxes: their marker
+        spec = session.hulls[body.name].primitive
+        if spec is not None:
+            targets[body.name] = Target(body.name, (*spec.centre, 0.0), (0.0, 0.0, 0.0, 1.0),
+                                        np.zeros(3), position_only=True, on_marker=True)
     for key, point in getattr(session, "planning", {}).items():
-        if point.source == "tracked":                   # a placed one has nothing to put back
+        if point.source in (TRACKED, MARKER):           # a placed one has nothing to put back
             name = LABELS[key]
             targets[name] = Target(name, tuple(point.position), (0.0, 0.0, 0.0, 1.0),
-                                   np.zeros(3), position_only=True)
+                                   np.zeros(3), position_only=True,
+                                   on_marker=point.source == MARKER)
     return targets
 
 
@@ -103,9 +114,13 @@ def check_placement(
     bodies:       list[RigidBody],
     position_tol: float = POSITION_TOL_M,
     angle_tol:    float = ANGLE_TOL_DEG,
+    loose:        list[tuple] = (),
 ) -> dict[str, Placement]:
     """
-    Compare live rigid bodies (world frame, Z-up) with the targets.
+    Compare live rigid bodies (world frame, Z-up) with the targets; a
+    cylinder's or box's target with the loose markers (world, Z-up) — the
+    nearest one free, seen from above (x, y only: a marker's height says
+    nothing about where the obstacle stands).
     Returns a Placement for every target, in the targets' order, then one
     (EXTRA) for every tracked live body that is not a target. Reserved
     bodies (boundary, and start / goal when not targets) are left out.
@@ -116,7 +131,21 @@ def check_placement(
         if key in POINTS:
             live[LABELS[key]] = b
     out = {}
+    free = [np.asarray(p, dtype=float) for p in loose]
+    for name, t in sorted(targets.items(), key=lambda kv: _nearest_loose(kv[1], free)[1]):
+        if not t.on_marker:
+            continue
+        i, d = _nearest_loose(t, free)
+        if i is None or d > SEARCH_M:
+            out[name] = Placement(name, State.MISSING)
+            continue
+        marker = free.pop(i)
+        move = np.array([t.position[0] - marker[0], t.position[1] - marker[1], 0.0])
+        ok = np.linalg.norm(move) <= position_tol
+        out[name] = Placement(name, State.PLACED if ok else State.MISPLACED, move, 0.0)
     for name, t in targets.items():
+        if t.on_marker:
+            continue
         body = live.get(name)
         if body is None or not body.tracking_valid:
             out[name] = Placement(name, State.MISSING)
@@ -135,6 +164,33 @@ def check_placement(
         if (b.name not in targets and b.tracking_valid
                 and not is_reserved(b.name)):
             out[b.name] = Placement(b.name, State.EXTRA)
+    return {**{n: out[n] for n in targets}, **{n: p for n, p in out.items() if n not in targets}}
+
+
+def _nearest_loose(t: Target, free: list) -> tuple[int | None, float]:
+    if not t.on_marker or not free:
+        return None, np.inf
+    d = [float(np.hypot(p[0] - t.position[0], p[1] - t.position[1])) for p in free]
+    i = int(np.argmin(d))
+    return i, d[i]
+
+
+def marker_bodies(targets: dict[str, Target], placements: dict[str, Placement],
+                  session_bodies: list[RigidBody]) -> list[RigidBody]:
+    """
+    Stand-in rigid bodies for the cylinders and boxes whose loose marker is
+    seen: their saved pose, moved to where the marker is now (to draw them).
+    """
+    saved = {b.name: b for b in session_bodies}
+    out = []
+    for name, t in targets.items():
+        p = placements.get(name)
+        if not t.on_marker or p is None or p.move is None or name not in saved:
+            continue
+        b = saved[name]
+        x, y, z = b.position.as_tuple()
+        out.append(replace(b, position=Vector3(x - p.move[0], y - p.move[1], z),
+                           tracking_valid=True))
     return out
 
 
