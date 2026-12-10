@@ -66,6 +66,8 @@ from ..adapters import octomap as octomap_adapter
 from ..colours import VIRTUAL_WALL_COLOUR, default_colour, to_rgb
 from ..geometry.hull import (
     BOUNDARY_BODY_NAME,
+    DEFAULT_EXTRUDE_HEIGHT_M,
+    ExtrudeSpec,
     FrameSpec,
     build_all_hulls,
     build_boundary,
@@ -175,7 +177,9 @@ class MainWindow(QMainWindow):
         self._world_frame: Frame | None = None   # converted Z-up/Y-up frame
         self._hulls  = {}          # name → HullResult
         self._skipped_bodies: list[str] = []   # streamed bodies with no hull
-        self._frames: dict[str, FrameSpec] = {}   # obstacles built as frames (name → spec)
+        # Shapes chosen for obstacles: name → FrameSpec | ExtrudeSpec | SOLID
+        # (others: a solid hull, or extruded if it is an outline on the floor)
+        self._shapes: dict[str, FrameSpec | ExtrudeSpec | str] = {}
         self._walls: dict[str, WallSpec | SlabSpec] = {}   # walls and slabs drawn in the tool
         self._wall_bodies: list = []              # their stand-in rigid bodies (poses)
         self._to_ceiling: set[str] = set()        # solid obstacles extended to the ceiling
@@ -339,6 +343,21 @@ class MainWindow(QMainWindow):
         obstacles = QWidget()
         obs_layout = QVBoxLayout(obstacles)
         obs_layout.setContentsMargins(0, 0, 0, 0)
+        self._extrude_spin = QDoubleSpinBox()
+        self._extrude_spin.setRange(0.01, 20.0)
+        self._extrude_spin.setDecimals(2)
+        self._extrude_spin.setSingleStep(0.1)
+        self._extrude_spin.setSuffix(" m")
+        self._extrude_spin.setValue(DEFAULT_EXTRUDE_HEIGHT_M)
+        self._extrude_spin.setToolTip(
+            "Height of obstacles drawn as outlines on the floor (markers at the\n"
+            "corners of the cross-section; Properties → Extruded). Each can set\n"
+            "its own under Properties.")
+        self._extrude_spin.valueChanged.connect(lambda _v: self._rebuild_geometry())
+        extrude_row = QHBoxLayout()
+        extrude_row.addWidget(QLabel("Extrude height:"))
+        extrude_row.addWidget(self._extrude_spin, stretch=1)
+        obs_layout.addLayout(extrude_row)
         obs_layout.addWidget(self._obstacle_table, stretch=1)
         wall_row = QHBoxLayout()
         wall_row.addWidget(self._btn_wall, stretch=1)
@@ -652,7 +671,7 @@ class MainWindow(QMainWindow):
         # (also when its frame could not be built, to switch it back to solid)
         sel = self._selected_obstacle
         many = len(self._selection) > 1 and all(n in self._hulls for n in self._selection)
-        editable = (sel in self._hulls or sel in self._frames or sel in self._skipped_bodies
+        editable = (sel in self._hulls or sel in self._shapes or sel in self._skipped_bodies
                     or sel in self._walls or many)
         shown = editable or (viewing and sel in self._hulls)   # a saved one: shown, read-only
         self._properties.setVisible(shown)
@@ -1033,7 +1052,7 @@ class MainWindow(QMainWindow):
         self._planning = planning_points(self._world_frame.rigid_bodies, self._placed)
         self._show_pins(self._planning)
 
-        self._hulls = build_all_hulls(obstacle_bodies, self._frames)
+        self._hulls = build_all_hulls(obstacle_bodies, self._shapes, self._extrude_spin.value())
         # Bodies that could not become obstacles (untracked, too few markers…)
         self._skipped_bodies = [b.name for b in obstacle_bodies if b.name not in self._hulls]
 
@@ -1189,9 +1208,10 @@ class MainWindow(QMainWindow):
             body = next((b for b in self._current_bodies() if b.name == name), None)
             horizontal = body is not None and frame_is_horizontal(body, hull.opening[1])
         self._shape_panel.show_spec(
-            hull.frame if hull else self._frames.get(name),
-            to_ceiling = name in self._to_ceiling or bool(hull and hull.to_ceiling),
-            horizontal = horizontal,
+            (hull.frame or hull.extrude) if hull else self._shapes.get(name),
+            to_ceiling     = name in self._to_ceiling or bool(hull and hull.to_ceiling),
+            horizontal     = horizontal,
+            session_height = self._extrude_spin.value(),
         )
         self._show_page(self._shape_panel)
 
@@ -1381,21 +1401,20 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def _on_shape_changed(self, spec):
-        """Shape panel: build the selected obstacle as a solid or a frame."""
+        """Shape panel: build the selected obstacle as a solid, a frame or an outline."""
         sel = self._selected_obstacle
-        if sel in self._hulls or sel in self._frames or sel in self._skipped_bodies:
+        if sel in self._hulls or sel in self._shapes or sel in self._skipped_bodies:
             self._set_shape(sel, spec)
 
-    def _set_shape(self, name: str, spec: FrameSpec | None):
-        """Build `name` as a frame (spec) or a solid (None), and redraw."""
-        if spec is None:
-            self._frames.pop(name, None)
-        else:
-            self._frames[name] = spec
+    def _set_shape(self, name: str, spec: FrameSpec | ExtrudeSpec | str):
+        """Build `name` as a frame, an extruded outline or SOLID, and redraw."""
+        self._shapes[name] = spec
         self._rebuild_geometry()
         if name not in self._hulls:
-            self._set_status(f"'{name}' could not be built as a frame — see the log "
-                             "(a frame needs 3+ markers, not all on a line).")
+            what = ("a frame" if isinstance(spec, FrameSpec) else
+                    "an outline" if isinstance(spec, ExtrudeSpec) else "a solid")
+            self._set_status(f"'{name}' could not be built as {what} — see the log "
+                             "(3+ markers, not all on a line; a solid needs 4+, not in one plane).")
 
     @pyqtSlot(str, str)
     def _on_obstacle_renamed(self, old_name: str, new_name: str):
@@ -1409,7 +1428,7 @@ class MainWindow(QMainWindow):
         hull = self._hulls.pop(old_name)
         hull.name = new_name
         self._hulls[new_name] = hull
-        for d in (self._frames, self._walls, self._colours):
+        for d in (self._shapes, self._walls, self._colours):
             if old_name in d:
                 d[new_name] = d.pop(old_name)
         if old_name in self._to_ceiling:
@@ -1527,6 +1546,7 @@ class MainWindow(QMainWindow):
                 wall_extrude_in = self._radio_inward.isChecked(),
                 notes           = opts.notes,
                 ceiling         = self._ceiling_spin.value(),
+                extrude_height  = self._extrude_spin.value(),
             )
             session_dir = export_session(
                 session, opts.folder, name=opts.session_name(),

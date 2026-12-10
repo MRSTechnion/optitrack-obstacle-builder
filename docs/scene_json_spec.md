@@ -21,7 +21,7 @@ orientations and meshes in a session use it. The
 
 ```json
 {
-  "version": "1.2",
+  "version": "1.3",
   "convention": "z_up",
   "origin": "optitrack",
   "units": "metres",
@@ -87,6 +87,19 @@ A model built as a frame (a gate or hoop; version 1.1) has two more keys:
 
 Models without `shape` are solid convex hulls. Readers of version 1.0
 files need no change.
+
+## Extruded outlines (`shape`, `extrude_height_m`)
+
+A model built from an outline on the floor (version 1.3) has
+
+```json
+"shape": {"type": "extruded", "height": 0.8, "session_height": true}
+```
+
+It stands from the floor (z = 0) up to `height` metres; its STL is that
+prism (convex). `session_height` says whether it used the session's height
+— `extrude_height_m` at the top level — rather than one of its own. With
+`"to_ceiling": true` it was raised to the ceiling.
 
 ## Colours and virtual walls (`color`, `"type": "virtual"`)
 

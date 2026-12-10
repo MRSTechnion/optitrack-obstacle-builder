@@ -78,6 +78,9 @@ Before connecting, check these in Motive:
   is silently left out. The same applies to a real obstacle whose markers are
   all occluded at capture time, so if an obstacle is missing, check that
   Motive can see its markers.
+- **A rigid body needs 3+ markers.** Motive lets you define one from fewer,
+  but never tracks it, so it is left out. Trained Markersets (Motive 3
+  assets) are ignored.
 - **Streaming:** Settings → Streaming → enable NatNet, transmission type
   **Multicast**.
 - **Network:** the tool connects to Motive at **192.168.77.1**, its address
@@ -114,6 +117,26 @@ and exported as markers that never collide (Gazebo), sites (MuJoCo) and
 `PoseStamped` topics (ROS 2); the OMPL example uses them when `--start` /
 `--goal` are left out. Reconstruction guides tracked ones back into place
 like obstacles (by position).
+
+## Outlines on the floor (extruded obstacles)
+
+For a 2D map of the room — obstacles marked by their footprint on the
+floor — put **one marker at each corner of the obstacle's cross-section**,
+on the floor, and define them in Motive as one rigid body. The tool
+extrudes the outline straight up from the floor to **Extrude height**
+(above the Obstacles table, 1 m by default). The markers' own heights are
+ignored. A rigid body whose markers all lie on the floor (within 10 cm of
+it, and level) is extruded automatically; any other can be under
+**Properties → Extruded**. Extruded obstacles show a ⇡ in the table.
+
+Each obstacle can have its own height: untick *Session* next to its
+**Height** under Properties. *Extend to ceiling* raises it to the ceiling
+instead.
+
+The outline is **convex**: markers inside it are ignored. For an L shape
+(or any shape with an inward corner), make one rigid body per convex
+piece, e.g. two rectangles. To keep it a solid hull as the markers are
+(e.g. a thin mat), choose **Solid**.
 
 ## Gates and hoops (frame obstacles)
 

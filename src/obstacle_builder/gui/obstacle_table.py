@@ -153,6 +153,7 @@ class ObstacleTable(QTableWidget):
             self.insertRow(i)
             self._add_row(i, name, markers, volume_cm3, colour)
             glyph = ("□", "Frame") if hull.frame is not None else \
+                    ("⇡", "Extruded outline (from the floor up)") if hull.extrude is not None else \
                     ("▦", "Virtual wall (drawn, for planners)") if hull.virtual else None
             if glyph:
                 dot = self.item(i, 0)

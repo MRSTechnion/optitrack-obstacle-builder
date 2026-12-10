@@ -114,7 +114,7 @@ def test_session_round_trip(tmp_path):
     d = export_session(build_session(hulls, None, [body]), tmp_path)
     scene = json.loads((d / "scene.json").read_text())
     model = scene["models"][0]
-    assert scene["version"] == "1.2"
+    assert scene["version"] == "1.3"
     assert model["shape"] == {"type": "frame", **{k: v for k, v in vars(spec).items()}}
     assert model["parts"] == [f"models/gate.part{i}.stl" for i in range(5)]
     assert all((d / p).exists() for p in model["parts"])

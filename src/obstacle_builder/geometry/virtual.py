@@ -439,6 +439,7 @@ def extend_to_ceiling(hull: HullResult, body: RigidBody, ceiling: float) -> Hull
         name            = hull.name,
         parts           = parts if hull.parts else None,     # a solid stays one convex piece
         frame           = hull.frame,
+        extrude         = hull.extrude,
         colour          = hull.colour,
         opening         = hull.opening,
         to_ceiling      = True,

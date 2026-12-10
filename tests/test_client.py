@@ -23,6 +23,7 @@ HOOKED = [
     "_NatNetClient__unpack_mocap_data",
     "_NatNetClient__unpack_data_descriptions",
     "_NatNetClient__create_data_socket",
+    "_NatNetClient__unpack_asset_data",
 ]
 
 
@@ -164,6 +165,44 @@ def test_sdk_parses_modeldef_packet_end_to_end(minor, with_sizes):
     rbs = owner.descs[0].rigid_body_list
     assert [(rb.sz_name, rb.id_num) for rb in rbs] == [(b"wall_left", 1), (b"pillar_1", 2)]
     assert len(rbs[0].rb_marker_list) == 3
+
+
+def _asset_desc_body(name: str) -> bytes:
+    """An asset description (Motive 3 Trained Markerset), as Motive 3.1 sends it."""
+    b = name.encode() + b"\0" + struct.pack("<iii", 1, 2, 1)        # type, id, 1 rigid body
+    b += _rigid_body_desc_body(name, (2 << 16) | 1, markers=1)
+    return b + struct.pack("<i", 0)                                   # no extra markers
+
+
+def test_assets_do_not_lose_the_other_names():
+    """A Trained Markerset in Motive broke the SDK's reader, and every name with it."""
+    payload = struct.pack("<i", 3)
+    for kind, body in ((1, _rigid_body_desc_body("wall_left", 1)),
+                       (6, _asset_desc_body("Test_ms")),
+                       (1, _rigid_body_desc_body("pillar_1", 2))):
+        payload += struct.pack("<ii", kind, len(body)) + body
+    owner = _FakeOwner()
+    sdk = client_mod._NatNetSDKInterceptor(owner)
+    sdk._NatNetClient__nat_net_requested_version = [4, 1, 0, 0]
+    sdk._NatNetClient__process_message(
+        struct.pack("<HH", NAT_MODELDEF, len(payload)) + payload, 0)
+    names = [rb.sz_name for rb in owner.descs[0].rigid_body_list]
+    assert names == [b"wall_left", b"pillar_1"]
+
+
+def test_frame_asset_data_is_read_and_skipped_exactly():
+    rb = struct.pack("<i3f4ffh", 7, 1.0, 2.0, 3.0, 0, 0, 0, 1, 0.001, 1)
+    marker = struct.pack("<i3ffhf", 9, 1.0, 2.0, 0.02, 0.014, 0, 0.0002)
+    assets = struct.pack("<ii", 2, 1) + rb + struct.pack("<i", 1) + marker
+    data = struct.pack("<ii", 1, len(assets)) + assets + b"REST"     # then the rest of the frame
+    consumed, parsed = client_mod._unpack_asset_data(data)
+    assert data[consumed:] == b"REST"
+    assert parsed.asset_id == 2 and parsed.get_rigid_body_count() == 1
+    assert parsed.asset_marker_list[0].pos == pytest.approx([1.0, 2.0, 0.02])
+    # garbled inside: still skipped by its size, never shifting the frame
+    bad = struct.pack("<ii", 5, 6) + b"\xff" * 6 + b"REST"
+    consumed, _ = client_mod._unpack_asset_data(bad)
+    assert bad[consumed:] == b"REST"
 
 
 def test_unparseable_descriptions_logged_not_raised(caplog):

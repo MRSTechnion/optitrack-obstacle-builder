@@ -14,6 +14,7 @@ import pytest
 
 QtWidgets = pytest.importorskip("PyQt6.QtWidgets")
 
+from obstacle_builder.geometry.hull import SOLID
 from obstacle_builder.gui.main_window import MainWindow
 from obstacle_builder.scene.scene_writer import build_session, export_session
 
@@ -319,7 +320,7 @@ def test_shape_panel_builds_a_frame_and_back(win, tmp_path):
     panel = win._shape_panel
     assert not panel.isEnabled()                             # nothing selected
     win._obstacle_table.select_by_name("ramp_a")
-    assert panel.isEnabled() and panel.spec() is None
+    assert panel.isEnabled() and panel.spec() == SOLID
 
     panel._frame.setChecked(True)                            # applied at once
     assert win._hulls["ramp_a"].frame == FrameSpec() and win._hulls["ramp_a"].parts
@@ -331,12 +332,12 @@ def test_shape_panel_builds_a_frame_and_back(win, tmp_path):
     assert win._selected_obstacle == "ramp_a" and panel.isEnabled()
 
     win._obstacle_table.select_by_name("pillar_1")           # the panel follows the selection
-    assert panel.spec() is None
+    assert panel.spec() == SOLID
     win._obstacle_table.select_by_name("ramp_a")
     assert panel.spec() == spec
 
     win._obstacle_table.item(win._obstacle_table._name_to_row["ramp_a"], 1).setText("gate")
-    assert win._frames == {"gate": spec}                     # the shape follows a rename
+    assert win._shapes == {"gate": spec}                     # the shape follows a rename
 
     import json
     session_dir = export_session(
@@ -356,7 +357,7 @@ def test_shape_panel_back_to_solid(win):
     win._obstacle_table.select_by_name("ramp_a")
     win._shape_panel._frame.setChecked(True)
     win._shape_panel._solid.setChecked(True)
-    assert win._frames == {} and win._hulls["ramp_a"].frame is None
+    assert win._shapes == {"ramp_a": SOLID} and win._hulls["ramp_a"].frame is None
 
 
 def test_export_names_remembered_options_and_no_overwrite(win, tmp_path, settings, monkeypatch):
@@ -764,3 +765,47 @@ def test_clear_walls_asks_first(win, monkeypatch):
     win._btn_clear_walls.click()
     assert win._walls == {} and not any(h.virtual for h in win._hulls.values())
     assert "ramp_a" in win._hulls and not win._btn_clear_walls.isEnabled()
+
+
+def _top(win, name):
+    """The obstacle's highest point in the world."""
+    from scipy.spatial.transform import Rotation
+    body = next(b for b in win._current_bodies() if b.name == name)
+    rot = Rotation.from_quat(body.orientation.as_tuple())
+    return (rot.apply(win._hulls[name].vertices) + body.position.as_tuple())[:, 2].max()
+
+
+def test_extruded_outline_session_height_and_override(win, tmp_path):
+    from obstacle_builder.geometry.hull import ExtrudeSpec
+    win._act_mock.trigger()
+    win._obstacle_table.select_by_name("ramp_a")
+    panel = win._shape_panel
+    assert not panel._form.isRowVisible(panel._height_row)        # Solid: no height row
+    panel._extruded.setChecked(True)
+    assert panel._form.isRowVisible(panel._height_row)
+    assert not panel._form.isRowVisible(panel._width)             # no frame rows
+    assert win._hulls["ramp_a"].extrude == ExtrudeSpec()
+    assert _top(win, "ramp_a") == pytest.approx(1.0)
+    row = win._obstacle_table._name_to_row["ramp_a"]
+    assert win._obstacle_table.item(row, 0).text() == "⇡"
+
+    win._extrude_spin.setValue(0.6)                                # the session's height
+    assert _top(win, "ramp_a") == pytest.approx(0.6)
+    assert panel._height.value() == pytest.approx(0.6) and not panel._height.isEnabled()
+    panel._use_session.setChecked(False)                           # its own
+    panel._height.setValue(0.3)
+    assert win._shapes["ramp_a"] == ExtrudeSpec(0.3)
+    win._extrude_spin.setValue(0.9)
+    assert _top(win, "ramp_a") == pytest.approx(0.3)
+
+    panel._to_ceiling.setChecked(True)                             # up to the ceiling
+    assert _top(win, "ramp_a") == pytest.approx(3.1)
+    assert not panel._height.isEnabled()
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    d = win.export_to(ExportOptions(tmp_path, name="x", add_time=False))
+    import json
+    scene = json.loads((d / "scene.json").read_text())
+    assert scene["extrude_height_m"] == 0.9
+    model = next(m for m in scene["models"] if m["name"] == "ramp_a")
+    assert model["shape"]["type"] == "extruded" and model["to_ceiling"]

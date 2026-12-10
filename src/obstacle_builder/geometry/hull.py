@@ -80,6 +80,45 @@ class FrameSpec:
         return cls(**{k: v for k, v in d.items() if k in fields})
 
 
+# Height of extruded outlines when the session's default is not set (m)
+DEFAULT_EXTRUDE_HEIGHT_M = 1.0
+
+# A rigid body whose markers all lie this low and this level is an outline
+# on the floor: it is extruded (unless its shape was chosen)
+_FLOOR_OUTLINE_MAX_Z_M = 0.10
+_FLOOR_OUTLINE_MAX_SPREAD_M = 0.05
+
+
+@dataclass
+class ExtrudeSpec:
+    """
+    An outline on the floor, extruded straight up: one marker at each corner
+    of the obstacle's cross-section (e.g. the corners of a table's footprint).
+    The markers' heights are ignored — the obstacle stands from the floor up
+    to `height`. The outline is convex: a shape with an inward corner (an L)
+    is made of several rigid bodies, one per convex piece.
+
+    height : metres, or None to use the session's default (Height X)
+    """
+    height: float | None = None
+
+    def effective_height(self, default: float) -> float:
+        return self.height if self.height is not None else default
+
+    def to_dict(self, default: float = DEFAULT_EXTRUDE_HEIGHT_M) -> dict:
+        return {"type": "extruded", "height": round(float(self.effective_height(default)), 6),
+                "session_height": self.height is None}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ExtrudeSpec:
+        return cls(None if d.get("session_height") else d.get("height"))
+
+
+# A shape chosen for a body (name → spec): a frame, an extruded outline, or
+# SOLID (a solid hull, even if it lies flat on the floor)
+SOLID = "solid"
+
+
 @dataclass
 class HullResult:
     """
@@ -98,6 +137,7 @@ class HullResult:
                convex (a frame: one per bar); None when the hull itself is.
                vertices/faces are then all the pieces together.
     frame    : the FrameSpec it was built with, or None (a solid hull)
+    extrude  : the ExtrudeSpec of an extruded floor outline, or None
     wall     : the WallSpec / SlabSpec of a drawn virtual box (geometry.virtual),
                or None (built from markers)
     colour   : "#RRGGBB" chosen for it, or None (palette by order)
@@ -113,6 +153,7 @@ class HullResult:
     name:            str
     parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
     frame:           FrameSpec | None = None
+    extrude:         ExtrudeSpec | None = None
     wall:            object | None = None          # WallSpec | SlabSpec
     colour:          str | None = None
     opening:         tuple[np.ndarray, np.ndarray] | None = None
@@ -268,25 +309,98 @@ def build_hull(body: RigidBody) -> HullResult | None:
 
 def build_all_hulls(
     bodies: list[RigidBody],
-    frames: dict[str, FrameSpec] | None = None,
+    shapes: dict[str, FrameSpec | ExtrudeSpec | str] | None = None,
+    extrude_height: float = DEFAULT_EXTRUDE_HEIGHT_M,
 ) -> dict[str, HullResult]:
     """
     Build hulls for a list of rigid bodies.
     Returns a dict mapping body name → HullResult.
-    Bodies named in `frames` are built as frames (build_frame). Reserved
-    names (boundary, start, goal) are skipped.
+    Bodies named in `shapes` are built as chosen: a frame (build_frame), an
+    extruded outline (build_extruded, `extrude_height` when it has none of
+    its own) or SOLID. Others are solid hulls — except an outline lying on
+    the floor (is_floor_outline), which is extruded. Reserved names
+    (boundary, start, goal) are skipped.
     Bodies that fail hull computation are skipped (with a warning logged).
     """
-    frames = frames or {}
+    shapes = shapes or {}
     results = {}
     for body in bodies:
         if body.name.strip().lower() in _RESERVED:
             continue                     # boundary / start / goal: never obstacles
-        spec = frames.get(body.name)
-        result = build_frame(body, spec) if spec else build_hull(body)
+        spec = shapes.get(body.name)
+        if spec is None and is_floor_outline(body):
+            spec = ExtrudeSpec()
+        if isinstance(spec, FrameSpec):
+            result = build_frame(body, spec)
+        elif isinstance(spec, ExtrudeSpec):
+            result = build_extruded(body, spec, extrude_height)
+        else:
+            result = build_hull(body)
         if result is not None:
             results[body.name] = result
     return results
+
+
+# ---------------------------------------------------------------------------
+# Rigid body → extruded floor outline
+# ---------------------------------------------------------------------------
+
+def is_floor_outline(body: RigidBody) -> bool:
+    """3+ markers, all on the floor (low and level): a footprint to extrude."""
+    if body.marker_count < 3:
+        return False
+    z = np.asarray(body.marker_positions, dtype=float)[:, 2]
+    return z.max() <= _FLOOR_OUTLINE_MAX_Z_M and np.ptp(z) <= _FLOOR_OUTLINE_MAX_SPREAD_M
+
+
+def build_extruded(body: RigidBody, spec: ExtrudeSpec,
+                   default_height: float = DEFAULT_EXTRUDE_HEIGHT_M) -> HullResult | None:
+    """
+    An outline on the floor, extruded up: the convex outline of the markers
+    seen from above, from the floor (z = 0) up to the spec's height (or
+    default_height). The markers' own heights are ignored.
+
+    Returns None if it cannot be built (tracking invalid, fewer than 3
+    markers, all on a line seen from above, or no height).
+    """
+    if not body.tracking_valid:
+        logger.warning(f"'{body.name}': skipping outline — tracking invalid.")
+        return None
+    if body.marker_count < 3:
+        logger.warning(f"'{body.name}': an extruded outline needs at least 3 markers, "
+                       f"one at each corner (has {body.marker_count}).")
+        return None
+    height = spec.effective_height(default_height)
+    if height <= 0:
+        logger.warning(f"'{body.name}': extrude height must be above the floor.")
+        return None
+    xy = np.asarray(body.marker_positions, dtype=float)[:, :2]
+    try:
+        outline = ConvexHull(xy)
+    except QhullError:
+        logger.warning(f"'{body.name}': its markers are on a line seen from above — "
+                       "cannot extrude an outline. For a standing gate, use Properties → Frame.")
+        return None
+    seen_from_above = len(np.unique(np.round(xy, 2), axis=0))   # stacked markers count once
+    if len(outline.vertices) < seen_from_above:
+        logger.warning(f"'{body.name}': {seen_from_above - len(outline.vertices)} marker(s) inside the "
+                       "outline are ignored (the outline is convex: split an L shape into "
+                       "rigid bodies).")
+    corners = xy[outline.vertices]
+    world = np.array([(x, y, z) for x, y in corners for z in (0.0, height)])
+    local = markers_to_local_frame(world, body.position.as_tuple(), body.orientation.as_tuple())
+    vertices, faces = _extract_hull_mesh(local, ConvexHull(local))
+    area = float(outline.volume)                        # 2D: its area
+    logger.info(f"'{body.name}': outline extruded — {len(corners)} corners, "
+                f"{area:.2f} m², {height:.2f} m high")
+    return HullResult(
+        vertices        = vertices,
+        faces           = faces,
+        volume          = area * height,
+        centroid_offset = vertices.mean(axis=0),
+        name            = body.name,
+        extrude         = spec,
+    )
 
 
 # ---------------------------------------------------------------------------

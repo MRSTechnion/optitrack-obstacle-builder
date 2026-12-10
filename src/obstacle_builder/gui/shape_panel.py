@@ -1,16 +1,20 @@
 """
 Shape panel — how the selected obstacle is built from its markers.
 
-    Solid : the convex hull of the markers (default)
-    Frame : a gate, hoop, arch or window — bars along the markers' outline,
-            the opening left empty (geometry.hull.build_frame)
+    Solid    : the convex hull of the markers (default)
+    Frame    : a gate, hoop, arch or window — bars along the markers' outline,
+               the opening left empty (geometry.hull.build_frame)
+    Extruded : an outline on the floor (a marker at each corner of the
+               cross-section), straight up to a height — the session's
+               (Obstacles → Extrude height) or its own (build_extruded)
 
-Sits under the obstacle table, so the 3D view stays visible; every change
-is applied at once (spec_changed).
+Only the rows of the chosen shape are shown. Sits under the obstacle
+table, so the 3D view stays visible; every change is applied at once
+(spec_changed).
 
 Signals:
-    spec_changed(spec: FrameSpec | None) — None means Solid
-    ceiling_changed(on: bool)            — Solid: extend its top to the ceiling
+    spec_changed(spec: FrameSpec | ExtrudeSpec | SOLID)
+    ceiling_changed(on: bool)            — extend its top to the ceiling
 """
 
 from __future__ import annotations
@@ -27,33 +31,40 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..geometry.hull import FrameSpec
+from ..geometry.hull import DEFAULT_EXTRUDE_HEIGHT_M, SOLID, ExtrudeSpec, FrameSpec
 
 
 class ShapePanel(QWidget):
 
-    spec_changed    = pyqtSignal(object)    # FrameSpec | None
+    spec_changed    = pyqtSignal(object)    # FrameSpec | ExtrudeSpec | SOLID
     ceiling_changed = pyqtSignal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        form = QFormLayout(self)
+        self._form = form = QFormLayout(self)
         form.setContentsMargins(8, 0, 0, 4)
+        self._horizontal = False
+        self._session_height = DEFAULT_EXTRUDE_HEIGHT_M
 
         kind = QHBoxLayout()
         self._solid = QRadioButton("Solid")
         self._frame = QRadioButton("Frame")
+        self._extruded = QRadioButton("Extruded")
         self._solid.setToolTip("The space enclosed by the markers (convex hull)")
         self._frame.setToolTip(
             "A gate, hoop, arch or window: bars along the markers' outline,\n"
             "the opening left empty. Markers on the inner edge of the opening,\n"
             "one at each corner, in one plane.")
+        self._extruded.setToolTip(
+            "An outline on the floor, straight up to a height: a marker at\n"
+            "each corner of the cross-section (the markers' heights are\n"
+            "ignored). The outline is convex — split an L shape into\n"
+            "several rigid bodies.")
         group = QButtonGroup(self)
-        group.addButton(self._solid)
-        group.addButton(self._frame)
+        for b in (self._solid, self._frame, self._extruded):
+            group.addButton(b)
+            kind.addWidget(b)
         self._solid.setChecked(True)
-        kind.addWidget(self._solid)
-        kind.addWidget(self._frame)
         kind.addStretch()
         form.addRow(kind)
 
@@ -62,8 +73,27 @@ class ShapePanel(QWidget):
             "Raise it up to the ceiling (Room boundary → Ceiling), so planners\n"
             "cannot pass over it. A gate keeps its opening: a standing gate is\n"
             "closed above its top bar, a lying one gets a chimney up from its rim.")
-        self._to_ceiling.toggled.connect(self.ceiling_changed)
+        self._to_ceiling.toggled.connect(self._ceiling_toggled)
         form.addRow(self._to_ceiling)
+
+        # Extruded: its height, or the session's
+        self._height = QDoubleSpinBox()
+        self._height.setRange(0.01, 20.0)
+        self._height.setDecimals(2)
+        self._height.setSingleStep(0.1)
+        self._height.setSuffix(" m")
+        self._height.setValue(DEFAULT_EXTRUDE_HEIGHT_M)
+        self._height.setToolTip("From the floor up")
+        self._use_session = QCheckBox("Session")
+        self._use_session.setChecked(True)
+        self._use_session.setToolTip("Use the session's height (Obstacles → Extrude height)")
+        height = QHBoxLayout()
+        height.addWidget(self._height, stretch=1)
+        height.addWidget(self._use_session)
+        self._height_row = QWidget()
+        self._height_row.setLayout(height)
+        height.setContentsMargins(0, 0, 0, 0)
+        form.addRow("Height:", self._height_row)
 
         default = FrameSpec()
         self._width = self._cm_spin(default.width, "Bar size in the frame's plane, outwards "
@@ -90,13 +120,18 @@ class ShapePanel(QWidget):
         checks.addWidget(self._flip)
         checks.addWidget(self._open)
         checks.addStretch()
-        form.addRow(checks)
+        self._checks_row = QWidget()
+        self._checks_row.setLayout(checks)
+        checks.setContentsMargins(0, 0, 0, 0)
+        form.addRow(self._checks_row)
 
         self._frame_widgets = (self._width, self._depth, self._markers_on, self._flip, self._open)
-        self._sync_enabled()
-        for w in (self._frame, self._flip, self._open):
+        self._inputs = (self._solid, self._frame, self._extruded, *self._frame_widgets,
+                        self._height, self._use_session)
+        self._sync()
+        for w in (self._frame, self._extruded, self._flip, self._open, self._use_session):
             w.toggled.connect(self._changed)
-        for spin in (self._width, self._depth):
+        for spin in (self._width, self._depth, self._height):
             spin.valueChanged.connect(self._changed)
         self._markers_on.currentIndexChanged.connect(self._changed)
 
@@ -111,34 +146,44 @@ class ShapePanel(QWidget):
         spin.setToolTip(tip)
         return spin
 
-    def show_spec(self, spec: FrameSpec | None, to_ceiling: bool = False,
-                  horizontal: bool = False):
+    def show_spec(self, spec, to_ceiling: bool = False, horizontal: bool = False,
+                  session_height: float = DEFAULT_EXTRUDE_HEIGHT_M):
         """
-        Show an obstacle's shape (no signals). Solid keeps the last frame
-        values. horizontal: a flat frame — it has no bottom to leave open.
+        Show an obstacle's shape (no signals): a FrameSpec, an ExtrudeSpec,
+        or SOLID / None. The other shapes keep their last values.
+        horizontal: a flat frame — it has no bottom to leave open.
+        session_height: shown for an outline that uses the session's height.
         """
         self._horizontal = horizontal
+        self._session_height = session_height
         self._to_ceiling.blockSignals(True)
         self._to_ceiling.setChecked(to_ceiling)
         self._to_ceiling.blockSignals(False)
-        widgets = (self._solid, self._frame, *self._frame_widgets)
-        for w in widgets:
+        for w in self._inputs:
             w.blockSignals(True)
-        (self._frame if spec else self._solid).setChecked(True)
-        if spec:
+        if isinstance(spec, FrameSpec):
+            self._frame.setChecked(True)
             self._width.setValue(spec.width * 100)
             self._depth.setValue(spec.depth * 100)
             self._markers_on.setCurrentIndex(1 if spec.on_edge else 0)
             self._flip.setChecked(spec.flip)
             self._open.setChecked(spec.open_bottom)
-        for w in widgets:
+        elif isinstance(spec, ExtrudeSpec):
+            self._extruded.setChecked(True)
+            self._use_session.setChecked(spec.height is None)
+            self._height.setValue(spec.effective_height(session_height))
+        else:
+            self._solid.setChecked(True)
+        for w in self._inputs:
             w.blockSignals(False)
-        self._sync_enabled()
+        self._sync()
 
-    def spec(self) -> FrameSpec | None:
-        """The shape currently chosen (None = Solid)."""
+    def spec(self):
+        """The shape currently chosen: FrameSpec, ExtrudeSpec or SOLID."""
+        if self._extruded.isChecked():
+            return ExtrudeSpec(None if self._use_session.isChecked() else self._height.value())
         if not self._frame.isChecked():
-            return None
+            return SOLID
         return FrameSpec(
             width       = self._width.value() / 100,
             depth       = self._depth.value() / 100,
@@ -147,15 +192,28 @@ class ShapePanel(QWidget):
             open_bottom = self._open.isChecked(),
         )
 
-    def _sync_enabled(self):
-        for w in self._frame_widgets:
-            w.setEnabled(self._frame.isChecked())
-        self._flip.setEnabled(self._frame.isChecked() and bool(self._markers_on.currentData()))
-        self._open.setEnabled(self._frame.isChecked() and not getattr(self, "_horizontal", False))
-        self._open.setToolTip("A horizontal frame has no bottom side" if
-                              getattr(self, "_horizontal", False) else
+    def _sync(self):
+        """Show the rows of the chosen shape; enable what applies."""
+        frame, extruded = self._frame.isChecked(), self._extruded.isChecked()
+        for w in (self._width, self._depth, self._markers_on, self._checks_row):
+            self._form.setRowVisible(w, frame)
+        self._form.setRowVisible(self._height_row, extruded)
+        self._flip.setEnabled(bool(self._markers_on.currentData()))
+        self._open.setEnabled(not self._horizontal)
+        self._open.setToolTip("A horizontal frame has no bottom side" if self._horizontal else
                               "Leave out the lowest side, e.g. a gate whose legs stand on the floor")
+        self._use_session.setEnabled(not self._to_ceiling.isChecked())
+        self._height.setEnabled(not self._use_session.isChecked()
+                                and not self._to_ceiling.isChecked())
+        if self._use_session.isChecked():
+            self._height.blockSignals(True)
+            self._height.setValue(self._session_height)
+            self._height.blockSignals(False)
+
+    def _ceiling_toggled(self, on: bool):
+        self._sync()
+        self.ceiling_changed.emit(on)
 
     def _changed(self, *_):
-        self._sync_enabled()
+        self._sync()
         self.spec_changed.emit(self.spec())

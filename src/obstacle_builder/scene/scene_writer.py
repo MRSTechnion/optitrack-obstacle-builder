@@ -35,7 +35,9 @@ from stl import mesh as stl_mesh  # numpy-stl
 from .. import planning
 from ..colours import normalise
 from ..geometry.hull import (
+    DEFAULT_EXTRUDE_HEIGHT_M,
     BoundaryResult,
+    ExtrudeSpec,
     FrameSpec,
     HullResult,
     _triangulate_polygon,
@@ -53,7 +55,8 @@ logger = logging.getLogger(__name__)
 #      "virtual" models (walls and slabs drawn in the tool), "holes",
 #      "to_ceiling", "ceiling_m", and "planning" (start / goal)
 # 1.2: a wall's "shape" has "points" (and "closed") instead of "start" / "end"
-_SCHEMA_VERSION = "1.2"
+# 1.3: "extruded" shapes (floor outlines) and "extrude_height_m"
+_SCHEMA_VERSION = "1.3"
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +77,7 @@ class Session:
     notes        : optional free-text notes stored in scene.json
     ceiling      : the room's ceiling height (m), or None
     planning     : start / goal for path planning (planning.PlanningPoint), or {}
+    extrude_height : the session's height for extruded outlines (m)
     """
     hulls:           dict[str, HullResult]
     boundary:        BoundaryResult | None
@@ -84,6 +88,7 @@ class Session:
     notes:           str = ""
     ceiling:         float | None = None
     planning:        dict = field(default_factory=dict)
+    extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +180,8 @@ def _write_session(session: Session, session_dir: Path) -> None:
         if hull.frame is not None:
             record["shape"] = {k: (round(v, 6) if isinstance(v, float) else v)
                                for k, v in hull.frame.to_dict().items()}
+        if hull.extrude is not None:
+            record["shape"] = hull.extrude.to_dict(session.extrude_height)
         if hull.wall is not None:
             record["shape"] = hull.wall.to_dict(session.ceiling)
         if hull.holes:
@@ -241,6 +248,7 @@ def _write_session(session: Session, session_dir: Path) -> None:
         "created":    datetime.now().isoformat(timespec="seconds"),
         "notes":      session.notes,
         "ceiling_m":  None if session.ceiling is None else round(session.ceiling, 6),
+        "extrude_height_m": round(session.extrude_height, 6),
         "planning":   planning.to_scene(session.planning) or None,
         "models":     stl_records,
         "boundary":   boundary_record,
@@ -281,6 +289,7 @@ def build_session(
     notes:           str = "",
     ceiling:         float | None = None,
     planning:        dict | None = None,
+    extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M,
 ) -> Session:
     """
     Construct a Session from the geometry pipeline outputs.
@@ -297,6 +306,7 @@ def build_session(
     notes           : optional user notes
     ceiling         : ceiling height (m) — walls and obstacles may reach it
     planning        : start / goal (planning.planning_points), or None
+    extrude_height  : the session's height for extruded outlines (m)
     """
     return Session(
         hulls           = hulls,
@@ -308,6 +318,7 @@ def build_session(
         notes           = notes,
         ceiling         = ceiling,
         planning        = dict(planning or {}),
+        extrude_height  = extrude_height,
     )
 
 
@@ -460,6 +471,8 @@ def load_session(path: Path) -> LoadedSession:
             name            = name,
             parts           = [_read_stl(session_dir / p) for p in model.get("parts", [])] or None,
             frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
+            extrude         = (ExtrudeSpec.from_dict(shape) if shape.get("type") == "extruded"
+                               else None),
             wall            = spec_from_dict(shape),
             holes           = list(model.get("holes", [])),
             to_ceiling      = bool(model.get("to_ceiling", False)),

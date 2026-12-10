@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import struct
 import sys
 import threading
 import time
@@ -42,6 +43,7 @@ if _NATNET_DIR not in sys.path:
 
 try:
     import DataDescriptions as _SDKDataDescriptions  # same module the SDK uses
+    import MoCapData as _SDKMoCapData
 
     from .NatNetClient import NatNetClient as _NatNetSDK
     _SDK_AVAILABLE = True
@@ -643,6 +645,12 @@ class _NatNetSDKInterceptor(_NatNetSDK if _SDK_AVAILABLE else object):
             logger.exception("Error handling NatNet mocap frame")
         return offset, mocap_data
 
+    # Assets (Motive 3.1+ / NatNet 4.1+, e.g. a Trained Markerset) in a frame.
+    # The SDK's own reader is broken (it uses raw bytes as counts), so any
+    # tracked asset would stop every frame. Read them ourselves.
+    def _NatNetClient__unpack_asset_data(self, data, packet_size, major, minor):
+        return _unpack_asset_data(bytes(data))
+
     # The SDK calls this after parsing DataDescriptions.
     def _NatNetClient__unpack_data_descriptions(self, data, packet_size, major, minor):
         data = bytes(data)
@@ -689,6 +697,9 @@ def _has_description_sizes(major: int, minor: int) -> bool:
     return (major == 4 and minor >= 1) or major > 4
 
 
+_ASSET_DESCRIPTION = 6       # NatNet description type of an asset (Motive 3.1+)
+
+
 def _strip_description_sizes(data: bytes) -> tuple[bytes, int]:
     """
     Convert a NatNet >= 4.1 data-descriptions payload to the layout the
@@ -701,10 +712,15 @@ def _strip_description_sizes(data: bytes) -> tuple[bytes, int]:
     UnicodeDecodeError on the rigid-body name). We drop the size fields and
     use them to cut each body out exactly.
 
+    Asset descriptions (e.g. a Trained Markerset in Motive 3) are left out:
+    the SDK's reader for them is broken and would lose every other name
+    (rigid bodies, cameras) with them. The tool does not use assets.
+
     Returns (payload without size fields, number of input bytes consumed).
     """
     count = int.from_bytes(data[0:4], "little")
-    out = bytearray(data[0:4])
+    out = bytearray()
+    kept, skipped = 0, []
     offset = 4
     for _ in range(count):
         if offset + 8 > len(data):
@@ -714,10 +730,62 @@ def _strip_description_sizes(data: bytes) -> tuple[bytes, int]:
         offset += 8
         if size < 0 or offset + size > len(data):
             raise ValueError(f"Bad NatNet description size {size} at offset {offset - 4}")
-        out += type_bytes
-        out += data[offset:offset + size]
+        body = data[offset:offset + size]
         offset += size
-    return bytes(out), offset
+        if int.from_bytes(type_bytes, "little") == _ASSET_DESCRIPTION:
+            skipped.append(body.split(b"\0", 1)[0].decode("utf-8", "replace"))
+            continue
+        out += type_bytes
+        out += body
+        kept += 1
+    if skipped:
+        logger.debug(f"Ignoring Motive assets (not used): {', '.join(skipped)}")
+    return kept.to_bytes(4, "little") + bytes(out), offset
+
+
+# Frame asset data (NatNet >= 4.1, per OptiTrack's C++ PacketClient.cpp):
+#   int32 asset count, int32 size in bytes of what follows, then per asset:
+#   int32 id; int32 nRBs, per RB: int32 id, 3 float pos, 4 float quat,
+#   float mean error, int16 params; int32 nMarkers, per marker: int32 id,
+#   3 float pos, float size, int16 params, float residual
+_ASSET_RB = struct.Struct("<i3f4ffh")
+_ASSET_MARKER = struct.Struct("<i3ffhf")
+
+
+def _unpack_asset_data(data: bytes):
+    """
+    The assets of one frame: (bytes consumed, MoCapData.AssetData — all
+    assets' rigid bodies and markers in its lists; the SDK's own add methods
+    are broken). The consumed length comes from the size field, so a reading
+    problem in the assets never shifts the rest of the frame (labelled
+    markers etc.).
+    """
+    count, size = struct.unpack_from("<ii", data, 0)
+    end = 8 + size
+    assets = _SDKMoCapData.AssetData()
+    try:
+        offset = 8
+        for _ in range(count):
+            asset_id, n_rbs = struct.unpack_from("<ii", data, offset)
+            offset += 8
+            assets.set_id(asset_id)
+            for _ in range(n_rbs):
+                rid, x, y, z, qx, qy, qz, qw, err, params = _ASSET_RB.unpack_from(data, offset)
+                offset += _ASSET_RB.size
+                assets.asset_rigid_body_list.append(_SDKMoCapData.AssetRigidBodyData(
+                    rid, [x, y, z], [qx, qy, qz, qw], err, params))
+            n_markers, = struct.unpack_from("<i", data, offset)
+            offset += 4
+            for _ in range(n_markers):
+                mid, x, y, z, msize, params, residual = _ASSET_MARKER.unpack_from(data, offset)
+                offset += _ASSET_MARKER.size
+                assets.asset_marker_list.append(_SDKMoCapData.AssetMarkerData(
+                    mid, [x, y, z], msize, params, residual))
+        if offset != end:
+            logger.debug(f"NatNet asset data: read {offset} of {end} bytes")
+    except struct.error:
+        logger.debug("NatNet asset data could not be read; skipped")
+    return end, assets
 
 
 # ---------------------------------------------------------------------------

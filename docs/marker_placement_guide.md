@@ -79,6 +79,24 @@ the front or back face of the bars are easier to attach than at their
 centre: choose *Markers on: Bar face* (and *Flip side* if the depth comes
 out on the wrong side).
 
+## Outlines on the floor (extruded obstacles)
+
+To map obstacles by their footprint — a 2D map extruded to a height —
+markers go on the floor instead of on the obstacle:
+
+- **One marker at each corner of the cross-section**, on the floor, e.g. 4
+  for a table's footprint. Their heights are ignored: the obstacle stands
+  from the floor up to *Extrude height* (or its own height).
+- **At least 3 markers**, not all on a line.
+- **The outline must be convex.** For an L shape, use one rigid body per
+  convex piece (two rectangles); markers inside an outline are ignored.
+- A round obstacle becomes a polygon: more markers around it follow the
+  curve more closely.
+
+A rigid body whose markers all lie on the floor is extruded automatically;
+an obstacle with real height should have markers at its top as well (and
+is built as a solid).
+
 ## Defining the rigid body in Motive
 
 1. Place the obstacle in the capture area with markers attached.
