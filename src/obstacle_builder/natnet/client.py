@@ -585,6 +585,12 @@ class _NatNetSDKInterceptor(_NatNetSDK if _SDK_AVAILABLE else object):
         if _SDK_AVAILABLE:
             super().__init__()
         self._owner = owner
+        # The layout Motive streams is known once its data descriptions have
+        # been read (see _NatNetClient__unpack_data_descriptions); frames
+        # wait for that, at most _LAYOUT_WAIT_S.
+        self._layout_known = False
+        self._waiting_since: float | None = None
+        self._bad_messages = 0
 
     # NOTE on naming: the SDK defines these as private double-underscore
     # methods, which Python name-mangles to `_NatNetClient__<name>`. The SDK
@@ -639,12 +645,38 @@ class _NatNetSDKInterceptor(_NatNetSDK if _SDK_AVAILABLE else object):
     # Multicast frames start arriving as soon as the data socket opens, before
     # Motive has answered NAT_CONNECT. Until then the SDK's NatNet version is
     # 0.0, so it parses those frames with the wrong layout ("Marker count too
-    # high", "Early End of Data Frame Suffix Data"). Drop them instead.
+    # high", "Early End of Data Frame Suffix Data"). Drop them instead — and
+    # until the data descriptions tell which layout Motive really streams.
+    # A message that cannot be read is skipped: an exception here would end
+    # the SDK's receive thread, and no frame would ever arrive again.
     def _NatNetClient__process_message(self, data, print_level=0):
-        if (self.get_major() == 0
-                and int.from_bytes(data[0:2], "little") == self.NAT_FRAMEOFDATA):
-            return self.NAT_FRAMEOFDATA
-        return super()._NatNetClient__process_message(data, print_level)
+        message_id = int.from_bytes(data[0:2], "little")
+        if message_id == self.NAT_FRAMEOFDATA and not self._ready_for_frames():
+            return message_id
+        try:
+            return super()._NatNetClient__process_message(data, print_level)
+        except Exception:
+            self._bad_messages += 1
+            if self._bad_messages == 1 or self._bad_messages % 1000 == 0:
+                logger.exception(
+                    f"Could not read a NatNet message (id {message_id}; "
+                    f"{self._bad_messages} so far), skipped. Reading NatNet "
+                    f"{self.get_major()}.{self.get_minor()}.")
+            return message_id
+
+    def _ready_for_frames(self) -> bool:
+        if self.get_major() == 0:
+            return False
+        if self._layout_known:
+            return True
+        now = time.monotonic()
+        if self._waiting_since is None:
+            self._waiting_since = now
+        elif now - self._waiting_since > _LAYOUT_WAIT_S:
+            self._layout_known = True
+            logger.warning(f"No data descriptions from Motive; reading frames as NatNet "
+                           f"{self.get_major()}.{self.get_minor()}.")
+        return self._layout_known
 
     # The SDK calls this internally after parsing each frame.
     # We override it to intercept the mocap_data object.
@@ -659,6 +691,15 @@ class _NatNetSDKInterceptor(_NatNetSDK if _SDK_AVAILABLE else object):
             logger.exception("Error handling NatNet mocap frame")
         return offset, mocap_data
 
+    # A frame's suffix (timestamps, flags). The SDK reads a precision
+    # timestamp (8 bytes) for any NatNet 4.x, but it is only in 4.1 and later
+    # (as its own comment says), so every 4.0 frame ran past its end. 4.0's
+    # suffix is the same as 3.x's: read it so.
+    def _NatNetClient__unpack_frame_suffix_data(self, data, packet_size, major, minor):
+        if (major, minor) == (4, 0):
+            major, minor = 3, 1
+        return super()._NatNetClient__unpack_frame_suffix_data(data, packet_size, major, minor)
+
     # Assets (Motive 3.1+ / NatNet 4.1+, e.g. a Trained Markerset) in a frame.
     # The SDK's own reader is broken (it uses raw bytes as counts), so any
     # tracked asset would stop every frame. Read them ourselves.
@@ -666,29 +707,57 @@ class _NatNetSDKInterceptor(_NatNetSDK if _SDK_AVAILABLE else object):
         return _unpack_asset_data(bytes(data))
 
     # The SDK calls this after parsing DataDescriptions.
+    #
+    # Motive reports the newest NatNet version it supports (e.g. 4.1), but
+    # streams the one set in Streaming → Bitstream Version, which any client
+    # may change (e.g. a ROS driver asking for 4.0). Read the descriptions in
+    # each layout, newest first, and keep the one that fits the packet
+    # exactly; the SDK then reads frames in that version too.
     def _NatNetClient__unpack_data_descriptions(self, data, packet_size, major, minor):
         data = bytes(data)
-        consumed = len(data)
-        try:
-            if _has_description_sizes(major, minor):
-                # Work around a bug in OptiTrack's Python sample (NatNet SDK
-                # 4.1): see _strip_description_sizes().
-                data, consumed = _strip_description_sizes(data)
-            _, data_descs = super()._NatNetClient__unpack_data_descriptions(
-                data, packet_size, major, minor
-            )
-        except Exception:
+        layouts = [(major, minor)] + [v for v in _DESCRIPTION_LAYOUTS if v != (major, minor)]
+        for version in layouts:
+            try:
+                consumed, data_descs = self._read_descriptions(data, *version)
+                break
+            except Exception as e:                 # noqa: BLE001 — any misread: next layout
+                logger.debug(f"Data descriptions are not NatNet {version[0]}.{version[1]}: {e!r}")
+        else:
+            self._layout_known = True               # read frames as Motive reported
             # Keep the SDK's command thread alive; without descriptions we
             # just lack body names / camera positions.
-            logger.exception(
+            logger.error(
                 f"NatNet SDK failed to parse data descriptions (stream NatNet "
-                f"{major}.{minor}). The Python SDK may not match Motive's version."
-            )
-            return consumed, _SDKDataDescriptions.DataDescriptions()
+                f"{major}.{minor}, nor {', '.join(f'{a}.{b}' for a, b in layouts[1:])}). "
+                f"The Python SDK may not match Motive's version.")
+            return len(data), _SDKDataDescriptions.DataDescriptions()
+        if version != (major, minor):
+            self._NatNetClient__nat_net_requested_version[:] = [*version, 0, 0]
+            logger.info(
+                f"Motive streams NatNet {version[0]}.{version[1]} (Motive: Streaming → "
+                f"Bitstream Version), not {major}.{minor}; reading frames that way.")
+        self._layout_known = True
         try:
             self._owner._on_data_descriptions(data_descs)
         except Exception:
             logger.exception("Error handling NatNet data descriptions")
+        return consumed, data_descs
+
+    def _read_descriptions(self, data: bytes, major: int, minor: int):
+        """
+        The descriptions read as NatNet major.minor: (bytes consumed, the
+        SDK's DataDescriptions). Raises unless that layout fits exactly.
+        """
+        payload, consumed = data, len(data)
+        if _has_description_sizes(major, minor):
+            # Work around a bug in OptiTrack's Python sample (NatNet SDK
+            # 4.1): see _strip_description_sizes().
+            payload, consumed = _strip_description_sizes(data)
+        offset, data_descs = super()._NatNetClient__unpack_data_descriptions(
+            payload, len(payload), major, minor)
+        if offset != len(payload):
+            raise ValueError(f"NatNet {major}.{minor} descriptions: read {offset} "
+                             f"of {len(payload)} bytes")
         return consumed, data_descs
 
 
@@ -704,6 +773,10 @@ def _local_ip_for(server_ip: str) -> str:
         except OSError:
             logger.warning(f"No route to {server_ip}; listening on all interfaces.")
             return "0.0.0.0"
+
+
+_DESCRIPTION_LAYOUTS = ((4, 1), (4, 0), (3, 1))   # tried newest first
+_LAYOUT_WAIT_S = 2.0      # frames wait this long for the data descriptions
 
 
 def _has_description_sizes(major: int, minor: int) -> bool:

@@ -82,7 +82,12 @@ Before connecting, check these in Motive:
   but never tracks it, so it is left out. Trained Markersets (Motive 3
   assets) are ignored.
 - **Streaming:** Settings → Streaming → enable NatNet, transmission type
-  **Multicast**.
+  **Multicast** (with Unicast selected in the tool, no frames arrive while
+  Motive multicasts). *Bitstream Version* 4.1 or 4.0 both work: Motive
+  always reports the newest version it supports, but streams the one set
+  there — and another client (e.g. a ROS driver) may change it. The tool
+  reads the layout Motive actually sends and logs it on connect, e.g.
+  "Motive streams NatNet 4.0".
 - **Network:** the tool connects to Motive at **192.168.77.1**, its address
   on the lab's MRS network. Connect this computer to that network, or type
   another address in the toolbar's *OptiTrack IP* field (`--server-ip` for

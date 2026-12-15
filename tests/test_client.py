@@ -24,6 +24,7 @@ HOOKED = [
     "_NatNetClient__unpack_data_descriptions",
     "_NatNetClient__create_data_socket",
     "_NatNetClient__unpack_asset_data",
+    "_NatNetClient__unpack_frame_suffix_data",
 ]
 
 
@@ -75,7 +76,7 @@ def test_data_descriptions_forwarded_to_owner(monkeypatch):
     owner = _FakeOwner()
     sdk = client_mod._NatNetSDKInterceptor(owner)
 
-    _, descs = sdk._NatNetClient__unpack_data_descriptions(b"", 0, 4, 0)
+    _, descs = sdk._NatNetClient__unpack_data_descriptions(b"7 bytes", 7, 4, 0)
     assert descs is sentinel
     assert owner.descs == [sentinel]
 
@@ -205,17 +206,66 @@ def test_frame_asset_data_is_read_and_skipped_exactly():
     assert bad[consumed:] == b"REST"
 
 
+def test_motive_streaming_an_older_version_is_detected(caplog):
+    """
+    Motive reports NatNet 4.1 but streams what its Bitstream Version is set to
+    (e.g. 4.0, asked for by another client): descriptions without size
+    fields. They are read as 4.0, and frames are then read as 4.0 too.
+    """
+    owner = _FakeOwner()
+    sdk = client_mod._NatNetSDKInterceptor(owner)
+    sdk._NatNetClient__nat_net_requested_version = [4, 1, 0, 0]
+    payload = _descriptions_payload(BODIES, with_sizes=False)
+    with caplog.at_level("INFO", logger=client_mod.logger.name):
+        sdk._NatNetClient__process_message(
+            struct.pack("<HH", NAT_MODELDEF, len(payload)) + payload, 0)
+    assert [rb.sz_name for rb in owner.descs[0].rigid_body_list] == [b"wall_left", b"pillar_1"]
+    assert (sdk.get_major(), sdk.get_minor()) == (4, 0)
+    assert "Motive streams NatNet 4.0" in caplog.text
+    assert sdk._layout_known
+
+
 def test_unparseable_descriptions_logged_not_raised(caplog):
     owner = _FakeOwner()
     sdk = client_mod._NatNetSDKInterceptor(owner)
     sdk._NatNetClient__nat_net_requested_version = [4, 1, 0, 0]
-
-    # 4.1 packet *without* size fields -> strip step sees nonsense sizes
-    payload = _descriptions_payload(BODIES, with_sizes=False)
+    payload = struct.pack("<i", 2) + b"\xff" * 40                   # no layout fits
     packet = struct.pack("<HH", NAT_MODELDEF, len(payload)) + payload
     sdk._NatNetClient__process_message(packet, 0)
-
     assert "failed to parse data descriptions" in caplog.text
+    assert (sdk.get_major(), sdk.get_minor()) == (4, 1)               # as Motive reported
+    assert sdk._layout_known                                          # frames go on
+
+
+def test_frames_wait_for_the_descriptions(monkeypatch):
+    called = []
+    monkeypatch.setattr(
+        NatNetClient, "_NatNetClient__unpack_mocap_data",
+        lambda self, *a: called.append(1) or (0, None),
+    )
+    sdk = client_mod._NatNetSDKInterceptor(_FakeOwner())
+    sdk._NatNetClient__nat_net_requested_version = [4, 1, 0, 0]
+    frame = struct.pack("<HH", sdk.NAT_FRAMEOFDATA, 4) + b"\0" * 4
+    sdk._NatNetClient__process_message(frame, 0)
+    assert called == []                                   # layout not known yet
+    sdk._waiting_since -= client_mod._LAYOUT_WAIT_S + 1   # no descriptions for too long
+    sdk._NatNetClient__process_message(frame, 0)
+    assert called == [1] and sdk._layout_known
+
+
+def test_an_unreadable_frame_does_not_stop_the_stream(monkeypatch, caplog):
+    """An exception would end the SDK's receive thread: no frame would ever come again."""
+    def bad(self, *a):
+        raise struct.error("unpack_from requires a buffer of at least 8 bytes")
+    monkeypatch.setattr(NatNetClient, "_NatNetClient__unpack_mocap_data", bad)
+    sdk = client_mod._NatNetSDKInterceptor(_FakeOwner())
+    sdk._NatNetClient__nat_net_requested_version = [4, 1, 0, 0]
+    sdk._layout_known = True
+    frame = struct.pack("<HH", sdk.NAT_FRAMEOFDATA, 4) + b"\0" * 4
+    for _ in range(3):
+        assert sdk._NatNetClient__process_message(frame, 0) == sdk.NAT_FRAMEOFDATA
+    assert sdk._bad_messages == 3
+    assert caplog.text.count("Could not read a NatNet message") == 1        # logged once
 
 
 def test_local_ip_for_picks_routing_interface():
@@ -419,3 +469,20 @@ def test_capture_refreshes_descriptions_first(monkeypatch):
     monkeypatch.setattr(client_mod, "_CAPTURE_TIMEOUT_S", 0.05)
     conn.capture_frame()
     assert calls == [1]
+
+
+# A NatNet 4.0 frame suffix as Motive 3.1 sends it (Bitstream Version 4.0):
+# timecode, sub, timestamp (double), 3 camera timestamps, params, end of data
+_SUFFIX_40 = bytes.fromhex(
+    "00000000 00000000 7dd2277dd2919340 14b4e55f14160000 d093e65f14160000"
+    "49a3e65f14160000 0100 00000000".replace(" ", ""))
+
+
+def test_natnet_40_frame_suffix_has_no_precision_timestamp():
+    """The SDK read 8 more bytes (4.1's precision timestamp) for 4.0: every frame failed."""
+    sdk = client_mod._NatNetSDKInterceptor(_FakeOwner())
+    offset, suffix = sdk._NatNetClient__unpack_frame_suffix_data(
+        _SUFFIX_40, len(_SUFFIX_40), 4, 0)
+    assert offset == len(_SUFFIX_40) - 4            # all but the end-of-data marker
+    assert suffix.timestamp == pytest.approx(1252.4557, abs=1e-3)
+    assert suffix.is_recording and suffix.param == 1
