@@ -179,13 +179,14 @@ class Opening:
 
     @classmethod
     def of(cls, hull: HullResult, body: RigidBody) -> Opening | None:
-        """The opening of a frame obstacle at its body's pose, or None."""
-        if hull.opening is None or hull.frame is None:
+        """The opening of a frame or tunnel obstacle at its body's pose, or None."""
+        if hull.opening is None or (hull.frame is None and hull.tunnel is None):
             return None
         corners, normal = hull.opening
         rot = Rotation.from_quat(body.orientation.as_tuple())
+        depth = hull.opening_depth or (hull.frame.depth if hull.frame else 0.0)
         return cls(hull.name, rot.apply(corners) + body.position.as_tuple(),
-                   rot.apply(normal), hull.frame.depth)
+                   rot.apply(normal), depth)
 
 
 # ---------------------------------------------------------------------------
@@ -475,12 +476,20 @@ def _extend(hull: HullResult, body: RigidBody, z: float, up: bool) -> HullResult
     )
 
 
+# A bar faces up / down when its outside points more than this far above /
+# below horizontal. Hand-placed markers make a gate's legs or a tunnel's
+# side walls lean a degree or so; they still face sideways (and extend),
+# while e.g. a chamfered gate's 45° shoulders face up (and are kept).
+_FACING_MIN_DEG = 20.0
+
+
 def _bars_facing(hull: HullResult, rot: Rotation, down: bool) -> list[bool]:
     """
-    For each convex piece: is it a frame bar whose outside faces down (the
-    opening is above it) — or up, with down=False? Its side of the opening
-    is the side nearest to it; outside is away from the opening's centre,
-    in the frame's plane.
+    For each convex piece: is it a frame bar (or tunnel wall) whose outside
+    faces down (the opening is above it) — or up, with down=False? Its side
+    of the opening is the side nearest to it; outside is away from the
+    opening's centre, in the opening's plane. Facing means more than
+    _FACING_MIN_DEG below / above horizontal.
     """
     if hull.opening is None:
         return [False] * len(hull.convex_parts)
@@ -502,7 +511,8 @@ def _bars_facing(hull: HullResult, rot: Rotation, down: bool) -> list[bool]:
         if np.dot(outward, (a + b) / 2 - centre) < 0:
             outward = -outward
         outward = rot.apply(outward / max(np.linalg.norm(outward), 1e-12))
-        out.append(outward[2] < -1e-3 if down else outward[2] > 1e-3)
+        limit = np.sin(np.radians(_FACING_MIN_DEG))
+        out.append(outward[2] < -limit if down else outward[2] > limit)
     return out
 
 

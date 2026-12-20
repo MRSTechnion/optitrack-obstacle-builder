@@ -65,7 +65,7 @@ orientations and meshes in a session use it. The
 }
 ```
 
-## Frame obstacles (`shape`, `parts`)
+## Frame and tunnel obstacles (`shape`, `parts`)
 
 A model built as a frame (a gate or hoop; version 1.1) has two more keys:
 
@@ -84,6 +84,18 @@ A model built as a frame (a gate or hoop; version 1.1) has two more keys:
   `stl`. `stl` is the whole frame (all bars, not convex): use it to draw the
   obstacle, and the parts wherever a convex shape is needed (MuJoCo, FCL,
   most physics engines), so the opening stays free.
+
+A **tunnel** (version 1.3) has `parts` too — one per wall — and
+
+```json
+"shape": {"type": "tunnel", "through": 0, "thickness": 0.05,
+          "open_bottom": false, "length_m": 0.8}
+```
+
+`through` is which way the passage goes, among the directions its markers
+allow, longest first (0 = longest); `thickness` is the walls' (outwards
+from the markers, which mark the passage's edge); `open_bottom` = the
+lowest wall left out; `length_m` is the tunnel's length (informative).
 
 Models without `shape` are solid convex hulls. Readers of version 1.0
 files need no change.

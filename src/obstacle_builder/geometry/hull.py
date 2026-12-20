@@ -80,6 +80,34 @@ class FrameSpec:
         return cls(**{k: v for k, v in d.items() if k in fields})
 
 
+@dataclass
+class TunnelSpec:
+    """
+    A tunnel: walls around a passage that goes right through the obstacle.
+    The markers sit on the inner edges of its two end openings — one at
+    each corner of each end (a box: 8 markers), each with a partner at the
+    other end. The cross-section is convex.
+
+    through     : which way the passage goes, among the directions the
+                  markers allow (tunnel_directions), longest first: 0 is
+                  the longest — a box has 3, a hexagonal tunnel 1
+    thickness   : wall thickness (m), outwards from the markers — the
+                  passage is exactly the markers' outline
+    open_bottom : leave out the lowest wall (e.g. for a ground robot)
+    """
+    through:     int   = 0
+    thickness:   float = 0.05
+    open_bottom: bool  = False
+
+    def to_dict(self) -> dict:
+        return {"type": "tunnel", **asdict(self)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> TunnelSpec:
+        fields = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in fields})
+
+
 # Height of extruded outlines when the session's default is not set (m)
 DEFAULT_EXTRUDE_HEIGHT_M = 1.0
 
@@ -137,14 +165,18 @@ class HullResult:
                convex (a frame: one per bar); None when the hull itself is.
                vertices/faces are then all the pieces together.
     frame    : the FrameSpec it was built with, or None (a solid hull)
+    tunnel   : the TunnelSpec it was built with, or None
     extrude  : the ExtrudeSpec of an extruded floor outline, or None
     primitive: the PrimitiveSpec of a cylinder / box on a loose marker
                (geometry.primitive), or None
     wall     : the WallSpec / SlabSpec of a drawn virtual box (geometry.virtual),
                or None (built from markers)
     colour   : "#RRGGBB" chosen for it, or None (palette by order)
-    opening  : a frame's opening — its corners (k, 3) in the body frame, in
-               order around it — and its plane's normal (body frame)
+    opening  : a frame's or tunnel's opening — its corners (k, 3) in the
+               body frame, in order around it (a tunnel's at mid-length) —
+               and its plane's normal (body frame; a tunnel's axis)
+    opening_depth : how far the opening goes along its normal: a frame's
+               depth, a tunnel's length (m)
     holes    : names of the gates whose openings were cut out of a drawn box
     to_ceiling : extended up to the ceiling (geometry.virtual.extend_to_ceiling)
     to_floor   : extended down to the floor (geometry.virtual.extend_to_floor)
@@ -156,11 +188,13 @@ class HullResult:
     name:            str
     parts:           list[tuple[np.ndarray, np.ndarray]] | None = None
     frame:           FrameSpec | None = None
+    tunnel:          TunnelSpec | None = None
     extrude:         ExtrudeSpec | None = None
     primitive:       object | None = None          # PrimitiveSpec
     wall:            object | None = None          # WallSpec | SlabSpec
     colour:          str | None = None
     opening:         tuple[np.ndarray, np.ndarray] | None = None
+    opening_depth:   float = 0.0
     holes:           list[str] = field(default_factory=list)
     to_ceiling:      bool = False
     to_floor:        bool = False
@@ -314,14 +348,14 @@ def build_hull(body: RigidBody) -> HullResult | None:
 
 def build_all_hulls(
     bodies: list[RigidBody],
-    shapes: dict[str, FrameSpec | ExtrudeSpec | str] | None = None,
+    shapes: dict[str, FrameSpec | TunnelSpec | ExtrudeSpec | str] | None = None,
     extrude_height: float = DEFAULT_EXTRUDE_HEIGHT_M,
 ) -> dict[str, HullResult]:
     """
     Build hulls for a list of rigid bodies.
     Returns a dict mapping body name → HullResult.
-    Bodies named in `shapes` are built as chosen: a frame (build_frame), an
-    extruded outline (build_extruded, `extrude_height` when it has none of
+    Bodies named in `shapes` are built as chosen: a frame (build_frame), a
+    tunnel (build_tunnel), an extruded outline (build_extruded, `extrude_height` when it has none of
     its own) or SOLID. Others are solid hulls — except an outline lying on
     the floor (is_floor_outline), which is extruded. Reserved names
     (boundary, start, goal) are skipped.
@@ -337,6 +371,8 @@ def build_all_hulls(
             spec = ExtrudeSpec()
         if isinstance(spec, FrameSpec):
             result = build_frame(body, spec)
+        elif isinstance(spec, TunnelSpec):
+            result = build_tunnel(body, spec)
         elif isinstance(spec, ExtrudeSpec):
             result = build_extruded(body, spec, extrude_height)
         else:
@@ -503,13 +539,30 @@ def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
     else:
         d0, d1 = -spec.depth / 2, spec.depth / 2
 
+    parts = _bars(corners, n, spec.width, d0, d1, sides, free_ends)
+    logger.info(f"'{body.name}': frame OK — {len(parts)} bars, "
+                f"{spec.width * 100:g} × {spec.depth * 100:g} cm")
+    return _parts_result(body.name, parts, frame=spec, opening=(corners, n),
+                         opening_depth=spec.depth)
+
+
+def _bars(corners: np.ndarray, n: np.ndarray, width: float, d0: float, d1: float,
+          sides: list[tuple[int, int]], free_ends: set[int]) -> list:
+    """
+    A straight bar along each side (i, j) of the convex outline `corners`
+    (in order around it, in the plane normal to n): `width` outwards from
+    the outline, from d0 to d1 along n. Bars are lengthened at the corners
+    to meet their neighbours in a mitre, except at `free_ends`.
+    """
+    k = len(corners)
+
     def unit(i, j):
         return (corners[j] - corners[i]) / np.linalg.norm(corners[j] - corners[i])
 
     def mitre(i):
         # Lengthening at corner i so neighbouring outer edges meet: w·tan(turn/2)
         cos_turn = np.clip(unit((i - 1) % k, i) @ unit(i, (i + 1) % k), -1.0, 1.0)
-        return min(spec.width * np.tan(np.arccos(cos_turn) / 2), 3 * spec.width)
+        return min(width * np.tan(np.arccos(cos_turn) / 2), 3 * width)
 
     middle = corners.mean(axis=0)
     parts = []
@@ -523,26 +576,153 @@ def build_frame(body: RigidBody, spec: FrameSpec) -> HullResult | None:
         pb = pb if b in free_ends else pb + along * mitre(b)
         box = np.array([
             p + out * w + n * d
-            for p in (pa, pb) for w in (0.0, spec.width) for d in (d0, d1)
+            for p in (pa, pb) for w in (0.0, width) for d in (d0, d1)
         ])
         parts.append(_extract_hull_mesh(box, ConvexHull(box)))
+    return parts
 
+
+def _parts_result(name: str, parts: list, **fields) -> HullResult:
+    """A HullResult made of convex pieces (a frame's bars, a tunnel's walls)."""
     vertices = np.vstack([pv for pv, _ in parts])
     offsets = np.cumsum([0] + [len(pv) for pv, _ in parts[:-1]])
     faces = np.vstack([pf + o for (_, pf), o in zip(parts, offsets, strict=True)])
-    volume = float(sum(ConvexHull(pv).volume for pv, _ in parts))
-    logger.info(f"'{body.name}': frame OK — {len(parts)} bars, "
-                f"{spec.width * 100:g} × {spec.depth * 100:g} cm")
     return HullResult(
         vertices        = vertices,
         faces           = faces,
-        volume          = volume,
+        volume          = float(sum(ConvexHull(pv).volume for pv, _ in parts)),
         centroid_offset = vertices.mean(axis=0),
-        name            = body.name,
+        name            = name,
         parts           = parts,
-        frame           = spec,
-        opening         = (corners, n),
+        **fields,
     )
+
+
+# ---------------------------------------------------------------------------
+# Rigid body → tunnel
+# ---------------------------------------------------------------------------
+
+# Markers pair up along a tunnel direction when each one's partner is where
+# the direction says, within this share of the tunnel's length (markers are
+# placed by hand) — but at least _TUNNEL_PAIR_MIN_TOL_M
+_TUNNEL_PAIR_TOL = 0.25
+_TUNNEL_PAIR_MIN_TOL_M = 0.02
+_TUNNEL_MIN_LENGTH_M = 0.05
+
+
+def tunnel_directions(body: RigidBody) -> list[tuple[np.ndarray, float, list]]:
+    """
+    The ways a tunnel can go through the body's markers, longest first:
+    (axis — a unit vector in the body frame, length, the marker pairs).
+
+    A direction counts when the markers pair up along it: every marker has
+    a partner at the other end of the tunnel, shifted by (about) the same
+    vector. A box's 8 corners give its 3 sides; a hexagonal tunnel's 12
+    markers give its axis only. Empty if the markers do not pair up.
+    """
+    local = markers_to_local_frame(
+        body.marker_positions, body.position.as_tuple(), body.orientation.as_tuple())
+    count = len(local)
+    if count < 6 or count % 2:
+        return []
+    found = []
+    for j in range(1, count):
+        d = local[j] - local[0]                         # marker 0 to a candidate partner
+        if np.linalg.norm(d) < _TUNNEL_MIN_LENGTH_M:
+            continue
+        pairs = _pair_along(local, d)
+        if pairs is None:
+            continue
+        shift = np.mean([local[q] - local[p] for p, q in pairs], axis=0)
+        length = float(np.linalg.norm(shift))
+        axis = shift / length
+        if axis[np.argmax(np.abs(axis))] < 0:            # same sign every capture
+            axis = -axis
+        if any(abs(axis @ a) > 0.95 for a, _, _ in found):
+            continue
+        found.append((axis, length, pairs))
+    return sorted(found, key=lambda f: -f[1])
+
+
+def _pair_along(local: np.ndarray, d: np.ndarray) -> list[tuple[int, int]] | None:
+    """Pair each marker p with a marker q ≈ p + d: [(p, q), ...], or None."""
+    tol = max(_TUNNEL_PAIR_MIN_TOL_M, _TUNNEL_PAIR_TOL * float(np.linalg.norm(d)))
+    free = set(range(len(local)))
+    pairs = []
+    for i in range(len(local)):
+        if i not in free:
+            continue
+        free.discard(i)
+        # The free marker that best completes i's pair, either way round
+        best = min(((float(np.linalg.norm(local[q] - local[p] - d)), p, q, k)
+                    for k in free for p, q in ((i, k), (k, i))), default=None)
+        if best is None or best[0] > tol:
+            return None
+        _, p, q, k = best
+        free.discard(k)
+        pairs.append((p, q))
+    return pairs
+
+
+def build_tunnel(body: RigidBody, spec: TunnelSpec) -> HullResult | None:
+    """
+    Build a tunnel: a wall along each side of its cross-section, the length
+    of the tunnel, so the passage through it is empty space. It is a frame
+    as deep as the tunnel is long: the cross-section is the markers' pairs
+    seen along the axis (spec.through), each pair's middle at mid-length.
+    The walls extend outwards from the markers by spec.thickness and meet in
+    mitres. With spec.open_bottom, the lowest wall in the world is left out
+    (not for a vertical shaft).
+
+    Returns None if it cannot be built (tracking invalid, the markers do not
+    pair up into two ends, or the cross-section is a line).
+    """
+    if not body.tracking_valid:
+        logger.warning(f"'{body.name}': skipping tunnel — tracking invalid.")
+        return None
+    if spec.thickness <= 0:
+        raise ValueError(f"'{body.name}': tunnel wall thickness must be positive")
+    directions = tunnel_directions(body)
+    if not directions:
+        logger.warning(f"'{body.name}': a tunnel needs a marker at each corner of both "
+                       "ends, each with a partner at the other end (a box: 8 markers).")
+        return None
+    axis, length, pairs = directions[min(max(spec.through, 0), len(directions) - 1)]
+
+    local = markers_to_local_frame(
+        body.marker_positions, body.position.as_tuple(), body.orientation.as_tuple())
+    mids = np.array([(local[p] + local[q]) / 2 for p, q in pairs])
+    centre = mids.mean(axis=0)
+    u = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])
+    u /= np.linalg.norm(u)
+    v = np.cross(axis, u)
+    uv = (mids - centre) @ np.stack([u, v], axis=1)
+    try:
+        order = ConvexHull(uv).vertices
+    except QhullError:
+        logger.warning(f"'{body.name}': the tunnel's cross-section is a line — cannot build it.")
+        return None
+    corners = centre + uv[order] @ np.stack([u, v])         # at mid-length
+
+    k = len(order)
+    sides = [(i, (i + 1) % k) for i in range(k)]
+    open_bottom = spec.open_bottom and not frame_is_horizontal(body, axis)
+    if spec.open_bottom and not open_bottom:
+        logger.warning(f"'{body.name}': a vertical tunnel has no bottom wall — "
+                       "'open bottom' is ignored.")
+    free_ends: set[int] = set()
+    if open_bottom:
+        world_z = (Rotation.from_quat(body.orientation.as_tuple()).apply(corners)
+                   + body.position.as_tuple())[:, 2]
+        lowest = min(sides, key=lambda e: world_z[e[0]] + world_z[e[1]])
+        sides.remove(lowest)
+        free_ends = set(lowest)
+
+    parts = _bars(corners, axis, spec.thickness, -length / 2, length / 2, sides, free_ends)
+    logger.info(f"'{body.name}': tunnel OK — {len(parts)} walls, {length:.2f} m long, "
+                f"{spec.thickness * 100:g} cm thick")
+    return _parts_result(body.name, parts, tunnel=spec, opening=(corners, axis),
+                         opening_depth=length)
 
 
 # ---------------------------------------------------------------------------

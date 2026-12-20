@@ -69,10 +69,12 @@ from ..geometry.hull import (
     DEFAULT_EXTRUDE_HEIGHT_M,
     ExtrudeSpec,
     FrameSpec,
+    TunnelSpec,
     build_all_hulls,
     build_boundary,
     build_hull,
     frame_is_horizontal,
+    tunnel_directions,
 )
 from ..geometry.primitive import PrimitiveSpec, build_primitive
 from ..geometry.transform import convert_frame
@@ -217,9 +219,9 @@ class MainWindow(QMainWindow):
         self._world_frame: Frame | None = None   # converted Z-up/Y-up frame
         self._hulls  = {}          # name → HullResult
         self._skipped_bodies: list[str] = []   # streamed bodies with no hull
-        # Shapes chosen for obstacles: name → FrameSpec | ExtrudeSpec | SOLID
+        # Shapes chosen for obstacles: name → FrameSpec | TunnelSpec | ExtrudeSpec | SOLID
         # (others: a solid hull, or extruded if it is an outline on the floor)
-        self._shapes: dict[str, FrameSpec | ExtrudeSpec | str] = {}
+        self._shapes: dict[str, FrameSpec | TunnelSpec | ExtrudeSpec | str] = {}
         self._walls: dict[str, WallSpec | SlabSpec] = {}   # walls and slabs drawn in the tool
         self._fixed_bodies: list = []             # stand-in rigid bodies (poses) of walls,
                                                   # cylinders and boxes
@@ -1170,8 +1172,8 @@ class MainWindow(QMainWindow):
                 self._hulls[name] = extend_to_ceiling(self._hulls[name], frame_bodies[name], ceiling)
 
         # Walls and slabs drawn in the tool (not from Motive), with holes where
-        # a gate (frame obstacle) stands in them
-        openings = [op for name, h in self._hulls.items() if h.frame is not None
+        # a gate (frame obstacle) or a tunnel stands in them
+        openings = [op for name, h in self._hulls.items() if name in frame_bodies
                     if (op := Opening.of(h, frame_bodies[name])) is not None]
         self._fixed_bodies = []
         for name, spec in self._walls.items():
@@ -1349,11 +1351,13 @@ class MainWindow(QMainWindow):
             self._show_page(panel)
             return
         horizontal = False
+        body = next((b for b in self._current_bodies() if b.name == name), None)
         if hull is not None and hull.opening is not None:
-            body = next((b for b in self._current_bodies() if b.name == name), None)
             horizontal = body is not None and frame_is_horizontal(body, hull.opening[1])
         self._shape_panel.show_spec(
-            (hull.frame or hull.extrude) if hull else self._shapes.get(name),
+            (hull.frame or hull.tunnel or hull.extrude) if hull else self._shapes.get(name),
+            directions     = ([length for _, length, _ in tunnel_directions(body)]
+                              if body is not None and body.markers else []),
             to_ceiling     = name in self._to_ceiling or bool(hull and hull.to_ceiling),
             horizontal     = horizontal,
             session_height = self._extrude_spin.value(),
@@ -1680,11 +1684,16 @@ class MainWindow(QMainWindow):
         if sel in self._hulls or sel in self._shapes or sel in self._skipped_bodies:
             self._set_shape(sel, spec)
 
-    def _set_shape(self, name: str, spec: FrameSpec | ExtrudeSpec | str):
-        """Build `name` as a frame, an extruded outline or SOLID, and redraw."""
+    def _set_shape(self, name: str, spec: FrameSpec | TunnelSpec | ExtrudeSpec | str):
+        """Build `name` as a frame, a tunnel, an extruded outline or SOLID, and redraw."""
         self._shapes[name] = spec
         self._rebuild_geometry()
         if name not in self._hulls:
+            if isinstance(spec, TunnelSpec):
+                self._set_status(f"'{name}' could not be built as a tunnel — it needs a "
+                                 "marker at each corner of both ends, each with a partner "
+                                 "at the other end (a box: 8).")
+                return
             what = ("a frame" if isinstance(spec, FrameSpec) else
                     "an outline" if isinstance(spec, ExtrudeSpec) else "a solid")
             self._set_status(f"'{name}' could not be built as {what} — see the log "

@@ -153,6 +153,7 @@ class ObstacleTable(QTableWidget):
             self.insertRow(i)
             self._add_row(i, name, markers, volume_cm3, colour)
             glyph = ("□", "Frame") if hull.frame is not None else \
+                    ("⊓", "Tunnel") if hull.tunnel is not None else \
                     ("⇡", "Extruded outline (from the floor up)") if hull.extrude is not None else \
                     (("○", "Cylinder on a loose marker") if hull.primitive.kind == "cylinder" else
                      ("▭", "Box on a loose marker")) if hull.primitive is not None else \

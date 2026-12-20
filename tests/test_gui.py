@@ -1030,3 +1030,28 @@ def test_an_outline_has_no_extend_to_floor(win):
     win._obstacle_table.select_by_name("ramp_a")
     win._shape_panel._extruded.setChecked(True)
     assert win._shape_panel._to_floor.isHidden()
+
+
+def test_tunnel_shape_and_its_direction(win, tmp_path):
+    import json
+
+    from obstacle_builder.gui.export_dialog import ExportOptions
+    win._act_mock.trigger()
+    win._obstacle_table.select_by_name("wall_left")               # a 0.9 × 0.1 × 0.8 m box
+    panel = win._shape_panel
+    panel._tunnel.setChecked(True)
+    hull = win._hulls["wall_left"]
+    assert hull.tunnel is not None and hull.opening_depth == pytest.approx(0.9)   # the longest
+    assert [panel._through.itemText(i) for i in range(panel._through.count())] == [
+        "0.90 m (longest)", "0.80 m", "0.10 m"]
+    assert panel._form.isRowVisible(panel._through) and not panel._form.isRowVisible(panel._width)
+    panel._through.setCurrentIndex(2)                              # through its 10 cm: a window
+    hull = win._hulls["wall_left"]
+    assert hull.tunnel.through == 2 and hull.opening_depth == pytest.approx(0.1)
+    row = win._obstacle_table._name_to_row["wall_left"]
+    assert win._obstacle_table.item(row, 0).text() == "⊓"
+
+    d = win.export_to(ExportOptions(tmp_path, name="t", add_time=False))
+    models = {m["name"]: m for m in json.loads((d / "scene.json").read_text())["models"]}
+    assert models["wall_left"]["shape"]["type"] == "tunnel"
+    assert models["wall_left"]["shape"]["through"] == 2

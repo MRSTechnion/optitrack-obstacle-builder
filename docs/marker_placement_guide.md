@@ -82,6 +82,22 @@ the front or back face of the bars are easier to attach than at their
 centre: choose *Markers on: Bar face* (and *Flip side* if the depth comes
 out on the wrong side).
 
+## Tunnels
+
+A tunnel is one rigid body marked at **both ends** (in the tool:
+**Properties → Tunnel**):
+
+- **One marker at each corner of each end's opening, on its inner edge**,
+  so a box-shaped tunnel has 8 markers. The walls are built **outwards**
+  from them, so the passage is exactly their outline.
+- **Each marker has a partner at the other end**, shifted the same way: the
+  two ends are the same shape, facing each other. The tool tolerates hand
+  placement (a few centimetres), but the more square the markers, the
+  straighter the walls.
+- **The cross-section must be convex** (a rectangle, hexagon, …).
+- Then choose which way it goes through (*Through*): a box's markers allow
+  three ways, listed by length.
+
 ## Outlines on the floor (extruded obstacles)
 
 To map obstacles by their footprint — a 2D map extruded to a height —

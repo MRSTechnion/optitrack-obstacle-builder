@@ -218,6 +218,28 @@ session and used by every export (each bar is a separate convex part, so
 MuJoCo, Gazebo and the collision layer keep the opening free). See
 `docs/marker_placement_guide.md`.
 
+### Tunnels
+
+For a tunnel — a passage right through an obstacle — choose **Tunnel**
+under Properties. It is one rigid body with a marker at each corner of
+**both** ends, on the inner edge of the openings (a box: 8 markers). The
+tool builds a wall along each side of the cross-section, the length of the
+tunnel, so the passage is free space. Tunnels show a ⊓ in the table.
+
+- **Through:** which way the passage goes. A box could be gone through
+  three ways, so the tool lists each with its length, longest first (the
+  default); pick another if the tunnel is shorter than it is wide. A
+  vertical one is a shaft, e.g. for a drone. A tunnel with another
+  cross-section (e.g. hexagonal) has one way through.
+- **Walls:** their thickness, outwards from the markers, so the passage is
+  exactly the markers' outline.
+- **Open bottom:** leaves out the lowest wall, e.g. for a ground robot.
+
+A tunnel behaves like a frame: each wall is a convex part in every export,
+*Extend to floor / ceiling* keep the passage free, a drawn wall gets a hole
+where a tunnel goes through it, and reconstruction puts it back like any
+obstacle.
+
 ## Virtual walls
 
 Real walls inside the capture volume would block the cameras, so draw them

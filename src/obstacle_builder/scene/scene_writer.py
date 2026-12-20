@@ -40,6 +40,7 @@ from ..geometry.hull import (
     ExtrudeSpec,
     FrameSpec,
     HullResult,
+    TunnelSpec,
     _triangulate_polygon,
     export_boundary_stl,
     export_hull_stl,
@@ -58,7 +59,7 @@ logger = logging.getLogger(__name__)
 # 1.2: a wall's "shape" has "points" (and "closed") instead of "start" / "end"
 # 1.3: "extruded" shapes (floor outlines) and "extrude_height_m"; "cylinder"
 #      and "box" shapes (static obstacles on one loose marker); "to_floor";
-#      planning "source": "marker"
+#      planning "source": "marker"; "tunnel" shapes
 _SCHEMA_VERSION = "1.3"
 
 
@@ -183,6 +184,10 @@ def _write_session(session: Session, session_dir: Path) -> None:
         if hull.frame is not None:
             record["shape"] = {k: (round(v, 6) if isinstance(v, float) else v)
                                for k, v in hull.frame.to_dict().items()}
+        if hull.tunnel is not None:
+            record["shape"] = {**{k: (round(v, 6) if isinstance(v, float) else v)
+                                  for k, v in hull.tunnel.to_dict().items()},
+                               "length_m": round(hull.opening_depth, 6)}
         if hull.extrude is not None:
             record["shape"] = hull.extrude.to_dict(session.extrude_height)
         if hull.primitive is not None:
@@ -478,6 +483,9 @@ def load_session(path: Path) -> LoadedSession:
             name            = name,
             parts           = [_read_stl(session_dir / p) for p in model.get("parts", [])] or None,
             frame           = FrameSpec.from_dict(shape) if shape.get("type") == "frame" else None,
+            tunnel          = (TunnelSpec.from_dict(shape) if shape.get("type") == "tunnel"
+                               else None),
+            opening_depth   = float(shape.get("length_m", 0.0)),
             extrude         = (ExtrudeSpec.from_dict(shape) if shape.get("type") == "extruded"
                                else None),
             primitive       = primitive_from_dict(shape),
