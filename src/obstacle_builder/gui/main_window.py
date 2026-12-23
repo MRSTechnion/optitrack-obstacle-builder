@@ -526,7 +526,7 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self._btn_export = QPushButton("Export…")
-        self._btn_export.setToolTip("Save the session: STLs + scene.json (File → Export scene…)")
+        self._btn_export.setToolTip("Save the session: STLs (+ OBJs) + scene.json (File → Export scene…)")
         self._btn_export.setFixedHeight(36)
         font = self._btn_export.font()
         font.setBold(True)
@@ -1909,6 +1909,8 @@ class MainWindow(QMainWindow):
             add_time = st.value("export/add_time", True, type=bool),
             gazebo   = st.value("export/gazebo", False, type=bool),
             octomap  = st.value("export/octomap", False, type=bool),
+            obj      = st.value("export/obj", False, type=bool),
+            scene_obj = st.value("export/scene_obj", False, type=bool),
         )
 
     def export_to(self, opts: ExportOptions, replace: bool = False) -> Path | None:
@@ -1930,6 +1932,8 @@ class MainWindow(QMainWindow):
                 rigid_bodies    = self._current_bodies(),
                 planning        = self._planning,
                 pois            = self._poi_points,
+                obj             = opts.obj,
+                scene_obj       = opts.scene_obj,
                 z_up            = self._radio_zup.isChecked(),
                 wall_height     = (
                     self._ceiling_spin.value()
@@ -1967,6 +1971,8 @@ class MainWindow(QMainWindow):
         st.setValue("export/add_time", opts.add_time)
         st.setValue("export/gazebo", opts.gazebo)
         st.setValue("export/octomap", opts.octomap)
+        st.setValue("export/obj", opts.obj)
+        st.setValue("export/scene_obj", opts.scene_obj)
         self._set_status(f"Exported → {session_dir}")
         return session_dir
 
@@ -1991,7 +1997,7 @@ class MainWindow(QMainWindow):
         box.setText("<b>OptiTrack Obstacle Builder</b><br>MRS — Multi-Robot Systems Lab")
         box.setInformativeText(
             "Generates 3D obstacle models from OptiTrack rigid bodies.\n\n"
-            "Outputs: STL files + scene.json\n"
+            "Outputs: STL (optionally OBJ) files + scene.json\n"
             "Coordinate convention: Z-up (default)\n\n"
             "The guides are in the Help menu."
         )

@@ -90,7 +90,7 @@ def test_session_round_trip_and_reconstruction(world, tmp_path):
                       world.rigid_bodies, pois=pois)
     d = export_session(s, tmp_path)
     scene = json.loads((d / "scene.json").read_text())
-    assert scene["version"] == "1.4"
+    assert scene["version"] == "1.5"
     assert [p["name"] for p in scene["planning"]["pois"]] == ["POI_dock", "shelf"]
     assert all(m["name"] != "POI_dock" for m in scene["models"])
     loaded = load_session(d)

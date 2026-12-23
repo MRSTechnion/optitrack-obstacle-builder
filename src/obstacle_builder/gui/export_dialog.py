@@ -5,7 +5,8 @@ Export dialog — where and how to save the session (File → Export scene…).
     Name       : the session folder's name, with the date and time added
                  unless unticked
     Notes      : free text saved in scene.json
-    Also write : a Gazebo world and/or an OctoMap next to it
+    Also write : OBJ models next to the STLs, the whole scene as one OBJ,
+                 a Gazebo world and/or an OctoMap
 
 The dialog only collects ExportOptions; MainWindow.export_to() does the
 export. It shows the folder that will be created; if a session of that
@@ -24,8 +25,10 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -46,6 +49,8 @@ class ExportOptions:
     notes:    str  = ""
     gazebo:   bool = False
     octomap:  bool = False
+    obj:      bool = False
+    scene_obj: bool = False
 
     def session_name(self) -> str:
         return session_folder_name(self.name, self.add_time)
@@ -74,8 +79,8 @@ class ExportDialog(QDialog):
     def __init__(self, options: ExportOptions, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle("Export scene")
-        self.setMinimumWidth(520)
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)   # never squeezed
         form = QFormLayout()
         layout.addLayout(form)
 
@@ -104,17 +109,27 @@ class ExportDialog(QDialog):
         self._notes.setPlaceholderText("optional — saved in scene.json, e.g. experiment setup A")
         form.addRow("Notes:", self._notes)
 
+        self._obj = QCheckBox("OBJ models (.obj)")
+        self._obj.setChecked(options.obj)
+        self._obj.setToolTip("Every model as OBJ too, next to its STL, with its colour "
+                             "(models/materials.mtl). For Blender, Unity, Isaac Sim…")
+        self._scene_obj = QCheckBox("Whole scene as one OBJ (scene.obj)")
+        self._scene_obj.setChecked(options.scene_obj)
+        self._scene_obj.setToolTip("Every model placed in the room, one named object each, "
+                                   "with its colour (scene.mtl). To view or render the scene.")
         self._gazebo = QCheckBox("Gazebo world (world.sdf)")
         self._gazebo.setChecked(options.gazebo)
         self._gazebo.setToolTip("Run it with: gz sim world.sdf. Same as obstacle-builder-gazebo.")
         self._octomap = QCheckBox("OctoMap (octomap.bt)")
         self._octomap.setChecked(options.octomap)
         self._octomap.setToolTip("5 cm 3D occupancy map. Same as obstacle-builder-octomap.")
-        row = QHBoxLayout()
-        row.addWidget(self._gazebo)
-        row.addWidget(self._octomap)
-        row.addStretch()
-        form.addRow("Also write:", row)
+        grid = QGridLayout()
+        grid.addWidget(self._obj, 0, 0)
+        grid.addWidget(self._scene_obj, 0, 1)
+        grid.addWidget(self._gazebo, 1, 0)
+        grid.addWidget(self._octomap, 1, 1)
+        grid.setColumnStretch(2, 1)
+        form.addRow("Also write:", grid)
 
         self._buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -127,6 +142,7 @@ class ExportDialog(QDialog):
             w.textChanged.connect(self._update_preview)
         self._add_time.toggled.connect(self._update_preview)
         self._update_preview()
+        self.resize(max(self.sizeHint().width(), 560), self.sizeHint().height())
 
     def options(self) -> ExportOptions:
         return ExportOptions(
@@ -136,6 +152,8 @@ class ExportDialog(QDialog):
             notes    = self._notes.text().strip(),
             gazebo   = self._gazebo.isChecked(),
             octomap  = self._octomap.isChecked(),
+            obj      = self._obj.isChecked(),
+            scene_obj = self._scene_obj.isChecked(),
         )
 
     def accept(self):

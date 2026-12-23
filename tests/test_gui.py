@@ -113,6 +113,42 @@ def test_export_optionally_writes_gazebo_world(win, tmp_path, with_gazebo):
     assert (session_dir / "world.sdf").exists() == with_gazebo
 
 
+@pytest.mark.parametrize("with_obj", [False, True])
+def test_export_optionally_writes_obj_models(win, tmp_path, with_obj):
+    from obstacle_builder.gui.export_dialog import ExportDialog, ExportOptions
+    win._act_mock.trigger()
+    win.export_to(ExportOptions(tmp_path, obj=with_obj))
+    models = next(tmp_path.glob("session_*")) / "models"
+    stls, objs = list(models.glob("*.stl")), list(models.glob("*.obj"))
+    assert stls and len(objs) == (len(stls) if with_obj else 0)
+    assert win._export_defaults().obj == with_obj                     # remembered
+    assert ExportDialog(win._export_defaults(), win).options().obj == with_obj
+
+
+def test_export_optionally_writes_the_scene_as_one_obj(win, tmp_path):
+    from obstacle_builder.gui.export_dialog import ExportDialog, ExportOptions
+    win._act_mock.trigger()
+    win.export_to(ExportOptions(tmp_path, scene_obj=True))
+    session_dir = next(tmp_path.glob("session_*"))
+    assert (session_dir / "scene.obj").exists() and (session_dir / "scene.mtl").exists()
+    assert ExportDialog(win._export_defaults(), win).options().scene_obj      # remembered
+
+
+def test_export_dialog_is_never_squeezed(win, tmp_path):
+    """With a large font too (labels were cut off): the dialog is as wide as its contents."""
+    from PyQt6.QtGui import QFont
+
+    from obstacle_builder.gui.export_dialog import ExportDialog, ExportOptions
+    dialog = ExportDialog(ExportOptions(tmp_path), win)
+    font = QFont(dialog.font())
+    font.setPointSize(16)
+    dialog.setFont(font)
+    dialog.show()
+    dialog.resize(200, 100)
+    assert dialog.width() >= dialog.layout().minimumSize().width() > 520
+    dialog.close()
+
+
 def test_axis_option_hidden_and_z_up(win, tmp_path):
     from obstacle_builder.gui.export_dialog import ExportOptions
     assert win._convention_group.isHidden()          # isVisible() is False for any unshown window

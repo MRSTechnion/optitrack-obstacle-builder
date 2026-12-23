@@ -51,7 +51,8 @@ python scripts/run.py
 - **Export…** (bottom of the sidebar, or File → Export scene…, Ctrl+S) — save
   the session: choose the folder (remembered), a name (with the date and time
   added unless you untick it), optional notes saved in `scene.json`, and
-  whether to also write a Gazebo world and an OctoMap. To update a session,
+  whether to also write OBJ models, the whole scene as one OBJ, a Gazebo
+  world and an OctoMap. To update a session,
   export again under its name: after you confirm, the new session replaces
   it and the old folder (with anything you added to it) goes to the Trash.
   The new session is complete before the old one is moved, so a failed
@@ -667,10 +668,13 @@ Each export creates a session folder inside the directory you choose, named
 <chosen directory>/
 └── session_YYYYMMDD_HHMMSS/
     ├── scene.json              world poses + metadata for every model
+    ├── scene.obj, scene.mtl    the whole scene as one OBJ (only with "Also write: Whole scene as one OBJ")
     ├── models/
     │   ├── <obstacle>.stl      one per obstacle: convex hull, body-local frame
     │   ├── boundary.stl        floor polygon of the room boundary
-    │   └── boundary_wall_N.stl wall panels (only with "Generate walls")
+    │   ├── boundary_wall_N.stl wall panels (only with "Generate walls")
+    │   ├── *.obj               every STL above as OBJ too (only with "Also write: OBJ models")
+    │   └── materials.mtl       the OBJ models' colours (only with "Also write: OBJ models")
     ├── world.sdf               Gazebo world (only with "Also write: Gazebo world")
     ├── octomap.bt              3D occupancy map (only with "Also write: OctoMap")
     └── mujoco.xml              MuJoCo scene (only from obstacle-builder-mujoco)
@@ -678,6 +682,23 @@ Each export creates a session folder inside the directory you choose, named
 
 The STLs are centred on each body's origin; `scene.json` places them in the
 world. See `docs/scene_json_spec.md`.
+
+**OBJ models.** Tick *OBJ models* under *Also write* to get each mesh as OBJ as
+well, next to its STL with the same name (`models/<obstacle>.obj`, its parts,
+the boundary and its walls), for tools that prefer OBJ (Blender, Unity, Isaac
+Sim, …). They are the same meshes, in the same body-local Z-up frame, plus
+each model's colour in `models/materials.mtl` (virtual walls see-through).
+
+**The whole scene as one OBJ.** Tick *Whole scene as one OBJ* to get
+`scene.obj` (with `scene.mtl`): every model already placed in the room, one
+named object each (obstacles, virtual walls, the boundary floor and walls),
+in its colour — to open the whole setup in one go, e.g. to view or render it.
+The positions are baked into the vertices, so each object's origin is the
+room's origin; a model's convex parts are left out (the model itself is
+there). For per-model poses use `scene.json` with the per-model files.
+
+When importing either, set the up axis to Z (Blender's OBJ import defaults
+to Y up).
 
 ## Supported platforms
 

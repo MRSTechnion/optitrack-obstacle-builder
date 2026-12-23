@@ -7,7 +7,8 @@ Pipeline per rigid body:
     3. Compute convex hull of local marker positions — or, for a frame
        (a gate, hoop, arch: see build_frame), one bar between each pair of
        neighbouring markers, so the opening stays empty
-    4. Export hull as STL (vertices centred at origin, body-local axes)
+    4. Export hull as STL, and optionally OBJ (vertices centred at origin,
+       body-local axes)
 
 Room boundary pipeline:
     1. Take world-frame camera positions
@@ -898,6 +899,42 @@ def export_stl(vertices: np.ndarray, faces: np.ndarray, path: Path) -> None:
 
     obstacle_mesh.save(str(path))
     logger.info(f"Saved STL: {path} ({n_faces} triangles)")
+
+
+def export_obj(vertices: np.ndarray, faces: np.ndarray, path: Path,
+               name: str, material: str | None = None,
+               mtllib: str | None = None) -> None:
+    """
+    Write a triangle mesh to a Wavefront OBJ file: one object `name`, the
+    same vertices and faces (and winding) as the STL. With `material` the
+    faces use that material from the `mtllib` file next to it.
+    """
+    export_obj_objects([(name, vertices, faces, material)], path, mtllib, title=name)
+
+
+def export_obj_objects(objects: list[tuple[str, np.ndarray, np.ndarray, str | None]],
+                       path: Path, mtllib: str | None = None, title: str = "") -> None:
+    """
+    Write several triangle meshes to one OBJ file, each a named object
+    (name, vertices, faces, material or None) — e.g. a whole scene.
+    """
+    lines = [f"# {title}" if title else "# OBJ", ""]
+    if mtllib:
+        lines.append(f"mtllib {mtllib}")
+    offset = 1                                            # OBJ indices start at 1
+    n_faces = 0
+    for name, vertices, faces, material in objects:
+        verts = np.asarray(vertices, dtype=float)
+        lines.append(f"o {name}")
+        lines += [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in verts]
+        if mtllib and material:
+            lines.append(f"usemtl {material}")
+        lines += [f"f {a + offset} {b + offset} {c + offset}"
+                  for a, b, c in np.asarray(faces, dtype=int)]
+        offset += len(verts)
+        n_faces += len(faces)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    logger.info(f"Saved OBJ: {path} ({len(objects)} object(s), {n_faces} triangles)")
 
 
 def export_hull_stl(result: HullResult, output_dir: Path) -> Path:

@@ -1,6 +1,7 @@
 # scene.json specification
 
-Every export session produces a `scene.json` alongside the STL files.
+Every export session produces a `scene.json` alongside the STL files (and,
+optionally, the same meshes as OBJ).
 This file is the universal interface between the tool and any downstream
 consumer (Gazebo, ROS 2, Unity, custom scripts).
 
@@ -21,11 +22,13 @@ orientations and meshes in a session use it. The
 
 ```json
 {
-  "version": "1.4",
+  "version": "1.5",
   "convention": "z_up",
   "origin": "optitrack",
   "units": "metres",
   "created": "2024-11-10T14:32:00",
+  "mesh_formats": ["stl"],
+  "scene_obj": null,
   "models": [
     {
       "name": "wall_left",
@@ -64,6 +67,27 @@ orientations and meshes in a session use it. The
   }
 }
 ```
+
+## Mesh formats (`mesh_formats`, `scene_obj`, version 1.5)
+
+`mesh_formats` lists the formats every mesh is written in: `["stl"]`, or
+`["stl", "obj"]` when *OBJ models* was ticked on export. The paths in
+`scene.json` name the STLs; with `"obj"` each one has an OBJ twin of the
+same name — `models/wall_left.stl` → `models/wall_left.obj`, and the same for
+`parts`, the boundary's `stl` and its `stl_files`. An OBJ holds the same
+triangles (same frame, same winding) as its STL, as one object named after
+the file, with a material from `models/materials.mtl`: the model's colour
+(`color`, else the palette by order), see-through (`d 0.35`) for virtual
+models, blue for the boundary. A model's parts use its material.
+Files without `mesh_formats` (before 1.5) have STLs only.
+
+`scene_obj` is `"scene.obj"` when *Whole scene as one OBJ* was ticked, else
+`null`. That file, next to `scene.json`, holds every model placed in the
+world (positions and orientations from `scene.json` applied to the
+vertices), one object per model named after it, plus `boundary` and
+`boundary_wall_<i>`; parts are left out. Its materials are in `scene.mtl`
+next to it, the same as `materials.mtl`. It does not depend on
+`mesh_formats`.
 
 ## Frame and tunnel obstacles (`shape`, `parts`)
 

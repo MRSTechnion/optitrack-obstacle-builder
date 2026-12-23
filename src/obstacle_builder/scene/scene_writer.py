@@ -12,7 +12,9 @@ and writes:
                 boundary_wall_0.stl  )
                 boundary_wall_1.stl  ) only if wall extrusion requested
                 ...                  )
+                *.obj + materials.mtl   the same meshes as OBJ (optional)
             scene.json
+            scene.obj + scene.mtl       the whole scene as one OBJ (optional)
 
 scene.json is the universal interface consumed by all downstream adapters
 (Gazebo, ROS 2, Unity, etc.). See docs/scene_json_spec.md for the schema.
@@ -30,10 +32,11 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 from stl import mesh as stl_mesh  # numpy-stl
 
 from .. import planning
-from ..colours import normalise
+from ..colours import default_colour, normalise, to_rgb
 from ..geometry.hull import (
     DEFAULT_EXTRUDE_HEIGHT_M,
     BoundaryResult,
@@ -44,6 +47,8 @@ from ..geometry.hull import (
     _triangulate_polygon,
     export_boundary_stl,
     export_hull_stl,
+    export_obj,
+    export_obj_objects,
     export_part_stls,
 )
 from ..geometry.primitive import primitive_from_dict
@@ -61,7 +66,14 @@ logger = logging.getLogger(__name__)
 #      and "box" shapes (static obstacles on one loose marker); "to_floor";
 #      planning "source": "marker"; "tunnel" shapes
 # 1.4: planning "pois" (named points of interest)
-_SCHEMA_VERSION = "1.4"
+# 1.5: "mesh_formats" — ["stl"], or ["stl", "obj"] when OBJs were written too;
+#      "scene_obj" — the whole scene as one OBJ, or null
+_SCHEMA_VERSION = "1.5"
+
+BOUNDARY_COLOUR = "#4D88D3"          # the room boundary's blue (as in the 3D view)
+_MTLLIB = "materials.mtl"
+_SCENE_OBJ, _SCENE_MTL = "scene.obj", "scene.mtl"
+_VIRTUAL_OPACITY = 0.35              # virtual walls/slabs: see-through, as in Gazebo
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +96,8 @@ class Session:
     planning     : start / goal for path planning (planning.PlanningPoint), or {}
     pois         : points of interest (name → planning.PlanningPoint), or {}
     extrude_height : the session's height for extruded outlines (m)
+    obj          : also write every mesh as OBJ (+ materials.mtl with colours)
+    scene_obj    : also write the whole scene as one OBJ (scene.obj + scene.mtl)
     """
     hulls:           dict[str, HullResult]
     boundary:        BoundaryResult | None
@@ -96,6 +110,8 @@ class Session:
     planning:        dict = field(default_factory=dict)
     extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M
     pois:            dict = field(default_factory=dict)
+    obj:             bool = False
+    scene_obj:       bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +269,11 @@ def _write_session(session: Session, session_dir: Path) -> None:
             ],
         }
 
+    if session.obj:
+        _write_objs(session, models_dir)
+    if session.scene_obj:
+        _write_scene_obj(session, session_dir)
+
     # --- Write scene.json ---------------------------------------------------
 
     scene = {
@@ -265,6 +286,8 @@ def _write_session(session: Session, session_dir: Path) -> None:
         "ceiling_m":  None if session.ceiling is None else round(session.ceiling, 6),
         "extrude_height_m": round(session.extrude_height, 6),
         "planning":   planning.to_scene(session.planning, session.pois) or None,
+        "mesh_formats": ["stl", "obj"] if session.obj else ["stl"],
+        "scene_obj":  _SCENE_OBJ if session.scene_obj else None,
         "models":     stl_records,
         "boundary":   boundary_record,
     }
@@ -279,6 +302,88 @@ def _write_session(session: Session, session_dir: Path) -> None:
         f"{len(stl_records)} obstacle(s), "
         f"boundary={'yes' if boundary_record else 'no'}"
     )
+
+
+def _obj_meshes(session: Session) -> list[tuple[str, str, list, str, float]]:
+    """
+    Every mesh of the session for OBJ export, as (model name,
+    [(name, vertices, faces, is_part)], colour, opacity) per model — the
+    model and its parts, then the boundary floor and its walls (already in
+    the world).
+    """
+    meshes = []
+    for index, (name, hull) in enumerate(session.hulls.items()):
+        colour = normalise(hull.colour or "") or default_colour(index)
+        opacity = _VIRTUAL_OPACITY if hull.virtual else 1.0
+        pieces = [(name, hull.vertices, hull.faces, False)]
+        pieces += [(f"{name}.part{i}", v, f, True) for i, (v, f) in enumerate(hull.parts or [])]
+        meshes.append((name, pieces, colour, opacity))
+    if session.boundary is not None:
+        b = session.boundary
+        pieces = [("boundary", b.floor_vertices, b.floor_faces, False)]
+        pieces += [(f"boundary_wall_{i}", v, f, False) for i, (v, f) in enumerate(b.wall_meshes)]
+        meshes.append(("boundary", pieces, BOUNDARY_COLOUR, 1.0))
+    return meshes
+
+
+def _material_names(meshes) -> list[str]:
+    """One material name per model: its name, made safe for .mtl and unique."""
+    names: list[str] = []
+    for name, *_ in meshes:
+        base = "".join(c if c.isalnum() or c in "_-." else "_" for c in name) or "model"
+        mat, n = base, 1
+        while mat in names:
+            n += 1
+            mat = f"{base}_{n}"
+        names.append(mat)
+    return names
+
+
+def _write_mtl(path: Path, meshes, materials: list[str]) -> None:
+    lines = ["# Materials for the OBJ models of this session", ""]
+    for mat, (_, _, colour, opacity) in zip(materials, meshes):
+        r, g, b = to_rgb(colour)
+        lines += [f"newmtl {mat}", f"Kd {r:.4f} {g:.4f} {b:.4f}", f"Ka {r:.4f} {g:.4f} {b:.4f}",
+                  "Ks 0.0000 0.0000 0.0000", f"d {opacity:.2f}", "illum 1", ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _write_objs(session: Session, models_dir: Path) -> None:
+    """
+    Write an OBJ next to every STL (same name, same frame and faces), and
+    materials.mtl with one material per model in its colour — the boundary
+    in blue, virtual walls see-through, as in Gazebo. A model's parts use
+    its material.
+    """
+    meshes = _obj_meshes(session)
+    materials = _material_names(meshes)
+    for mat, (_, pieces, _, _) in zip(materials, meshes):
+        for name, verts, faces, _ in pieces:
+            export_obj(verts, faces, models_dir / f"{name}.obj", name, mat, _MTLLIB)
+    _write_mtl(models_dir / _MTLLIB, meshes, materials)
+
+
+def _write_scene_obj(session: Session, session_dir: Path) -> None:
+    """
+    Write the whole scene as one OBJ (scene.obj + scene.mtl): each model a
+    named object, placed in the world by its pose (as in scene.json), with
+    its colour. A model's parts are left out — together they are the model.
+    """
+    meshes = _obj_meshes(session)
+    materials = _material_names(meshes)
+    objects = []
+    for mat, (name, pieces, _, _) in zip(materials, meshes):
+        for piece, verts, faces, is_part in pieces:
+            if is_part:
+                continue
+            if name in session.hulls:
+                position, quaternion = _get_world_pose(_find_body(session.rigid_bodies, name))
+                verts = Rotation.from_quat(list(quaternion)).apply(np.asarray(verts, dtype=float))
+                verts = verts + np.asarray(position, dtype=float)
+            objects.append((piece, verts, faces, mat))
+    export_obj_objects(objects, session_dir / _SCENE_OBJ, _SCENE_MTL,
+                       title="The whole scene, in the world frame (Z up, metres)")
+    _write_mtl(session_dir / _SCENE_MTL, meshes, materials)
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +411,8 @@ def build_session(
     planning:        dict | None = None,
     extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M,
     pois:            dict | None = None,
+    obj:             bool = False,
+    scene_obj:       bool = False,
 ) -> Session:
     """
     Construct a Session from the geometry pipeline outputs.
@@ -324,6 +431,8 @@ def build_session(
     planning        : start / goal (planning.planning_points), or None
     extrude_height  : the session's height for extruded outlines (m)
     pois            : points of interest (planning.poi_points), or None
+    obj             : also write the meshes as OBJ
+    scene_obj       : also write the whole scene as one OBJ
     """
     return Session(
         hulls           = hulls,
@@ -337,6 +446,8 @@ def build_session(
         planning        = dict(planning or {}),
         extrude_height  = extrude_height,
         pois            = dict(pois or {}),
+        obj             = obj,
+        scene_obj       = scene_obj,
     )
 
 
