@@ -60,7 +60,8 @@ logger = logging.getLogger(__name__)
 # 1.3: "extruded" shapes (floor outlines) and "extrude_height_m"; "cylinder"
 #      and "box" shapes (static obstacles on one loose marker); "to_floor";
 #      planning "source": "marker"; "tunnel" shapes
-_SCHEMA_VERSION = "1.3"
+# 1.4: planning "pois" (named points of interest)
+_SCHEMA_VERSION = "1.4"
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +82,7 @@ class Session:
     notes        : optional free-text notes stored in scene.json
     ceiling      : the room's ceiling height (m), or None
     planning     : start / goal for path planning (planning.PlanningPoint), or {}
+    pois         : points of interest (name → planning.PlanningPoint), or {}
     extrude_height : the session's height for extruded outlines (m)
     """
     hulls:           dict[str, HullResult]
@@ -93,6 +95,7 @@ class Session:
     ceiling:         float | None = None
     planning:        dict = field(default_factory=dict)
     extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M
+    pois:            dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +264,7 @@ def _write_session(session: Session, session_dir: Path) -> None:
         "notes":      session.notes,
         "ceiling_m":  None if session.ceiling is None else round(session.ceiling, 6),
         "extrude_height_m": round(session.extrude_height, 6),
-        "planning":   planning.to_scene(session.planning) or None,
+        "planning":   planning.to_scene(session.planning, session.pois) or None,
         "models":     stl_records,
         "boundary":   boundary_record,
     }
@@ -302,6 +305,7 @@ def build_session(
     ceiling:         float | None = None,
     planning:        dict | None = None,
     extrude_height:  float = DEFAULT_EXTRUDE_HEIGHT_M,
+    pois:            dict | None = None,
 ) -> Session:
     """
     Construct a Session from the geometry pipeline outputs.
@@ -319,6 +323,7 @@ def build_session(
     ceiling         : ceiling height (m) — walls and obstacles may reach it
     planning        : start / goal (planning.planning_points), or None
     extrude_height  : the session's height for extruded outlines (m)
+    pois            : points of interest (planning.poi_points), or None
     """
     return Session(
         hulls           = hulls,
@@ -331,6 +336,7 @@ def build_session(
         ceiling         = ceiling,
         planning        = dict(planning or {}),
         extrude_height  = extrude_height,
+        pois            = dict(pois or {}),
     )
 
 
@@ -447,6 +453,7 @@ class LoadedSession:
     marker_counts : name → marker count recorded at export
     boundary      : BoundaryResult rebuilt from the boundary record, or None
     planning      : start / goal saved with it (planning.PlanningPoint), may be empty
+    pois          : points of interest saved with it (name → planning.PlanningPoint)
     """
     session_dir:   Path
     scene:         dict
@@ -455,6 +462,7 @@ class LoadedSession:
     marker_counts: dict[str, int]
     boundary:      BoundaryResult | None
     planning:      dict = field(default_factory=dict)
+    pois:          dict = field(default_factory=dict)
 
 
 def load_session(path: Path) -> LoadedSession:
@@ -518,6 +526,7 @@ def load_session(path: Path) -> LoadedSession:
         marker_counts = marker_counts,
         boundary      = boundary,
         planning      = planning.from_scene(scene),
+        pois          = planning.pois_from_scene(scene),
     )
 
 

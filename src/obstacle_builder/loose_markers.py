@@ -11,6 +11,10 @@ things only:
                  exported, not reconstructed.
     primitives — a cylinder or box placed on one (geometry.primitive): a
                  static obstacle, identified by its marker's position.
+    points     — the start / goal, or a named point of interest (planning.py)
+
+A marker on an object (inside a rigid body's outline seen from above) or
+above the floor is not a guide, but can still be a point: a POI marker.
 
 Anything a robot interacts with should be a proper rigid body.
 
@@ -21,6 +25,9 @@ Filters, so only real floor markers count:
     guide_points  : on the floor (below 10 cm), and not near a rigid body's
                     markers or inside its outline (a rigid body that loses
                     tracking shows its markers as loose ones for a while)
+    sort_markers  : the guides, and the POI markers — the others that are not
+                    near a rigid body's markers (that filter is kept: it is
+                    what tells a lost body's markers apart)
 
 No Qt here: the NatNet client, the GUI and reconstruction share it.
 """
@@ -64,6 +71,42 @@ class StableMarkers:
         return out
 
 
+def sort_markers(
+    loose:     list[tuple],
+    body_markers: dict[str, np.ndarray],
+    outlines:  list[str] | None = None,
+    taken:     list[tuple] = (),
+    max_z:     float = FLOOR_MAX_Z_M,
+    near:      float = NEAR_BODY_M,
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    """
+    The loose markers (world, Z-up) that are guides, and those that are POI
+    markers. Neither is within `near` of any rigid body's markers
+    (body_markers: name → (N, 3) last seen positions) or of a point already
+    `taken` (by a cylinder, box, wall corner, start / goal, POI), seen from
+    above — as they follow their marker (nearest), whatever its height.
+    A guide is also on the floor and not inside the outline seen from above
+    of the bodies named in `outlines` (default: all); the others are POI
+    markers.
+    """
+    guides, pois = [], []
+    names = list(body_markers) if outlines is None else outlines
+    hulls = [h for n in names if n in body_markers
+             if (h := _outline(body_markers[n])) is not None]
+    others = [np.asarray(m, dtype=float).reshape(-1, 3) for m in body_markers.values()]
+    used = np.asarray(taken, dtype=float).reshape(-1, len(taken[0]))[:, :2] if len(taken) else None
+    for p in loose:
+        q = np.asarray(p, dtype=float)
+        if any(len(m) and np.linalg.norm(m - q, axis=1).min() <= near for m in others):
+            continue
+        if used is not None and np.linalg.norm(used - q[:2], axis=1).min() <= near:
+            continue
+        on_object = any(np.all(h.equations[:, :2] @ q[:2] + h.equations[:, 2] <= near)
+                        for h in hulls)
+        (pois if q[2] > max_z or on_object else guides).append(tuple(float(v) for v in q))
+    return guides, pois
+
+
 def guide_points(
     loose:     list[tuple],
     body_markers: dict[str, np.ndarray],
@@ -72,33 +115,8 @@ def guide_points(
     max_z:     float = FLOOR_MAX_Z_M,
     near:      float = NEAR_BODY_M,
 ) -> list[tuple[float, float, float]]:
-    """
-    The loose markers (world, Z-up) that can be guides: on the floor, not
-    within `near` of any rigid body's markers (body_markers: name → (N, 3)
-    last seen positions), not inside the outline seen from above of the
-    bodies named in `outlines` (default: all), and not within `near` of a
-    point already `taken` (by a cylinder, box, wall corner, start / goal),
-    seen from above — as they follow their marker (nearest), whatever its
-    height.
-    """
-    out = []
-    names = list(body_markers) if outlines is None else outlines
-    hulls = [h for n in names if n in body_markers
-             if (h := _outline(body_markers[n])) is not None]
-    others = [np.asarray(m, dtype=float).reshape(-1, 3) for m in body_markers.values()]
-    used = np.asarray(taken, dtype=float).reshape(-1, len(taken[0]))[:, :2] if len(taken) else None
-    for p in loose:
-        q = np.asarray(p, dtype=float)
-        if q[2] > max_z:
-            continue
-        if any(len(m) and np.linalg.norm(m - q, axis=1).min() <= near for m in others):
-            continue
-        if used is not None and np.linalg.norm(used - q[:2], axis=1).min() <= near:
-            continue
-        if any(np.all(h.equations[:, :2] @ q[:2] + h.equations[:, 2] <= near) for h in hulls):
-            continue
-        out.append(tuple(float(v) for v in q))
-    return out
+    """The guides of sort_markers (on the floor, on no object, free)."""
+    return sort_markers(loose, body_markers, outlines, taken, max_z, near)[0]
 
 
 def _outline(markers: np.ndarray):

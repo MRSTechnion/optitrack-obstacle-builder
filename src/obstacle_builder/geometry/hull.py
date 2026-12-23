@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation
 from stl import mesh as stl_mesh  # numpy-stl
 
 from ..natnet.types import CameraInfo, RigidBody
+from ..planning import is_reserved
 from .transform import markers_to_local_frame
 
 logger = logging.getLogger(__name__)
@@ -254,9 +255,6 @@ BOUNDARY_MODES = ("corners", "all", "rigid_body")
 # Matched case-insensitively; never treated as an obstacle.
 BOUNDARY_BODY_NAME = "boundary"
 
-# Rigid bodies with these names (any case) are never obstacles: the boundary,
-# and the start and goal for path planning (see planning.py)
-_RESERVED = frozenset({BOUNDARY_BODY_NAME, "start", "goal"})
 
 
 # ---------------------------------------------------------------------------
@@ -358,14 +356,14 @@ def build_all_hulls(
     tunnel (build_tunnel), an extruded outline (build_extruded, `extrude_height` when it has none of
     its own) or SOLID. Others are solid hulls — except an outline lying on
     the floor (is_floor_outline), which is extruded. Reserved names
-    (boundary, start, goal) are skipped.
+    (boundary, start, goal, POI_<name>) are skipped.
     Bodies that fail hull computation are skipped (with a warning logged).
     """
     shapes = shapes or {}
     results = {}
     for body in bodies:
-        if body.name.strip().lower() in _RESERVED:
-            continue                     # boundary / start / goal: never obstacles
+        if is_reserved(body.name):
+            continue                     # boundary / start / goal / POI: never obstacles
         spec = shapes.get(body.name)
         if spec is None and is_floor_outline(body):
             spec = ExtrudeSpec()

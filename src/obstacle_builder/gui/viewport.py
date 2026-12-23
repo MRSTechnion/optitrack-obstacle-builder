@@ -13,7 +13,9 @@ Renders:
     closed). With points=1 (placing a start / goal), one click:
     floor_point_picked(point)
   - Guides (set_guides): loose markers on the floor, as small rings; a
-    click on one emits guide_clicked(point); drawing a wall snaps to them
+    click on one emits guide_clicked(point); drawing a wall snaps to them.
+    POI markers (loose markers on objects or above the floor, for points
+    only): drawn at their height, picked on screen; also guide_clicked
   - Pins (set_pins): the start and goal for path planning — a pole from
     the floor to the point, a dot and a ring; dashed for a target
   - Reconstruction (set_targets): each obstacle's saved pose as a ghost
@@ -115,6 +117,8 @@ _FOV_Y_DEG = 45.0     # gluPerspective in resizeGL
 _CLOSE_LOOP_M = 0.10  # a click this near the first point closes the wall
 _SNAP_M       = 0.08  # a click this near a guide lands on it
 _GUIDE_RGB    = (0.35, 0.85, 0.95)
+_POI_MARKER_RGB = (0.78, 0.60, 0.92)
+_PICK_PX      = 12    # a click this near a POI marker on screen picks it
 
 
 def floor_point(mx: float, my: float, width: int, height: int, *, azimuth: float,
@@ -142,6 +146,24 @@ def floor_point(mx: float, my: float, width: int, height: int, *, azimuth: float
         return None
     hit = origin + s * direction
     return float(hit[0]), float(hit[1])
+
+
+def screen_point(point, width: int, height: int, *, azimuth: float, elevation: float,
+                 distance: float, pan: tuple[float, float]) -> tuple[float, float] | None:
+    """
+    Where the world `point` is drawn by paintGL, in widget pixels (the
+    inverse of floor_point); None if it is behind the camera.
+    """
+    rot = (Rotation.from_euler("x", -elevation, degrees=True)
+           * Rotation.from_euler("z", azimuth, degrees=True))
+    eye = rot.apply(np.asarray(point, dtype=float) - [pan[0], pan[1], 0.0]) - [0.0, 0.0, distance]
+    if eye[2] >= -1e-9:
+        return None
+    aspect = width / max(height, 1)
+    t = math.tan(math.radians(_FOV_Y_DEG) / 2)
+    ndc_x = eye[0] / -eye[2] / (t * aspect)
+    ndc_y = eye[1] / -eye[2] / t
+    return (ndc_x + 1.0) / 2.0 * width, (1.0 - ndc_y) / 2.0 * height
 
 
 def _to_world(point, position, quaternion) -> tuple[float, float, float]:
@@ -206,6 +228,8 @@ class Viewport3D(QOpenGLWidget):
         self._guides: list[tuple] = []
         self._show_guides = True
         self._selected_guide: tuple | None = None
+        self._poi_markers: list[tuple] = []       # on objects / above the floor
+        self._show_poi_markers = True
 
         # Pins: name → (position (x, y, z), rgb, ghost) — start / goal
         self._pins: dict[str, tuple] = {}
@@ -351,15 +375,42 @@ class Viewport3D(QOpenGLWidget):
     # Guides (loose markers on the floor)
     # ------------------------------------------------------------------
 
-    def set_guides(self, points: list[tuple], selected: tuple | None = None):
-        """Loose markers to show (world (x, y, z)), and the selected one."""
+    def set_guides(self, points: list[tuple], selected: tuple | None = None,
+                   poi_markers: list[tuple] | None = None):
+        """
+        Loose markers to show (world (x, y, z)), the selected one (a guide or
+        a POI marker), and the POI markers (None: as they were).
+        """
         self._guides = [tuple(p) for p in points]
         self._selected_guide = selected
+        if poi_markers is not None:
+            self._poi_markers = [tuple(p) for p in poi_markers]
         self.update()
 
     def set_guides_visible(self, visible: bool):
         self._show_guides = visible
         self.update()
+
+    def set_poi_markers_visible(self, visible: bool):
+        self._show_poi_markers = visible
+        self.update()
+
+    def _clickable(self) -> bool:
+        return bool((self._show_guides and self._guides)
+                    or (self._show_poi_markers and self._poi_markers))
+
+    def _poi_marker_at(self, pos: QPoint) -> tuple | None:
+        """The POI marker drawn nearest to the mouse, if within _PICK_PX."""
+        if not self._show_poi_markers or not self._poi_markers:
+            return None
+        best, best_d = None, _PICK_PX
+        for p in self._poi_markers:
+            at = screen_point(p, self.width(), self.height(), azimuth=self._azimuth,
+                              elevation=self._elevation, distance=self._distance,
+                              pan=(self._pan_x, self._pan_y))
+            if at is not None and (d := math.hypot(at[0] - pos.x(), at[1] - pos.y())) <= best_d:
+                best, best_d = p, d
+        return best
 
     def _guide_near(self, point) -> tuple | None:
         if not self._show_guides or not self._guides:
@@ -368,12 +419,53 @@ class Viewport3D(QOpenGLWidget):
         return g if math.hypot(g[0] - point[0], g[1] - point[1]) <= _SNAP_M else None
 
     def _guide_click(self, pos: QPoint):
+        marker = self._poi_marker_at(pos)
+        if marker is not None:
+            self.guide_clicked.emit(marker)
+            return
         hit = floor_point(pos.x(), pos.y(), self.width(), self.height(),
                           azimuth=self._azimuth, elevation=self._elevation,
                           distance=self._distance, pan=(self._pan_x, self._pan_y))
         self.guide_clicked.emit(self._guide_near(hit) if hit is not None else None)
 
+    def _is_selected(self, g) -> bool:
+        s = self._selected_guide
+        return s is not None and math.hypot(g[0] - s[0], g[1] - s[1]) < 1e-3 and \
+            abs(g[2] - s[2]) < 1e-3
+
+    def _draw_poi_markers(self):
+        """POI markers: a ring at the marker's height, a dotted line down to the floor."""
+        if not self._show_poi_markers or not self._poi_markers:
+            return
+        glDisable(GL_DEPTH_TEST)
+        glPointSize(7.0)
+        glColor4f(*_POI_MARKER_RGB, 1.0)
+        glBegin(GL_POINTS)
+        for p in self._poi_markers:
+            glVertex3f(*p)
+        glEnd()
+        glLineWidth(1.5)
+        for x, y, z in self._poi_markers:
+            selected = self._is_selected((x, y, z))
+            glColor4f(*((1.0, 1.0, 1.0) if selected else _POI_MARKER_RGB), 0.9)
+            r = 0.07 if selected else 0.04
+            glBegin(GL_LINE_LOOP)
+            for k in range(20):
+                a = 2 * math.pi * k / 20
+                glVertex3f(x + r * math.cos(a), y + r * math.sin(a), z)
+            glEnd()
+            if z > 0.02:
+                glEnable(GL_LINE_STIPPLE)
+                glLineStipple(1, 0x3333)
+                glBegin(GL_LINES)
+                glVertex3f(x, y, 0.0)
+                glVertex3f(x, y, z)
+                glEnd()
+                glDisable(GL_LINE_STIPPLE)
+        glEnable(GL_DEPTH_TEST)
+
     def _draw_guides(self):
+        self._draw_poi_markers()
         if not self._show_guides or not self._guides:
             return
         glDisable(GL_DEPTH_TEST)
@@ -385,8 +477,7 @@ class Viewport3D(QOpenGLWidget):
         glEnd()
         glLineWidth(1.5)
         for g in self._guides:
-            selected = self._selected_guide is not None and \
-                math.hypot(g[0] - self._selected_guide[0], g[1] - self._selected_guide[1]) < 1e-3
+            selected = self._is_selected(g)
             hover = self._picking and self._pick_hover is not None and \
                 math.hypot(g[0] - self._pick_hover[0], g[1] - self._pick_hover[1]) < 1e-3
             r = 0.09 if selected or hover else 0.05
@@ -526,6 +617,7 @@ class Viewport3D(QOpenGLWidget):
         self._pins.clear()
         self._pin_guides.clear()
         self._guides = []
+        self._poi_markers = []
         self._selected_guide = None
         self.update()
 
@@ -890,7 +982,7 @@ class Viewport3D(QOpenGLWidget):
             straight = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self._pick_click(event.pos(), straight)
         elif (not self._picking and event.button() == Qt.MouseButton.LeftButton
-                and self._press_pos is not None and self._guides and self._show_guides
+                and self._press_pos is not None and self._clickable()
                 and (event.pos() - self._press_pos).manhattanLength() < 5):
             self._guide_click(event.pos())                  # a click (not a pan) on a guide?
         self._last_mouse = None

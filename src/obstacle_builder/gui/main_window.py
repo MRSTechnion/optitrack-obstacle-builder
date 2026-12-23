@@ -87,11 +87,18 @@ from ..geometry.virtual import (
     extend_to_floor,
     stands_on_floor,
 )
-from ..loose_markers import FOLLOW_M, guide_points, nearest
+from ..loose_markers import FOLLOW_M, nearest, sort_markers
 from ..natnet.client import DEFAULT_SERVER_IP, MockNatNetConnection, NatNetConnection
 from ..natnet.types import Frame
 from ..planning import COLOURS as PLANNING_COLOURS
-from ..planning import LABELS, MARKER, is_reserved, planning_points
+from ..planning import (
+    LABELS,
+    MARKER,
+    POI_COLOUR,
+    is_reserved,
+    planning_points,
+    poi_points,
+)
 from ..reconstruct import (
     ANGLE_TOL_DEG,
     POSITION_TOL_M,
@@ -231,6 +238,7 @@ class MainWindow(QMainWindow):
         # markers as loose ones: they are not guides)
         self._loose: list[tuple] = []
         self._guides: list[tuple] = []
+        self._poi_markers: list[tuple] = []       # on an object / above the floor: points only
         self._selected_guide: tuple | None = None
         self._body_markers: dict[str, np.ndarray] = {}
         # Cylinders / boxes placed on loose markers (name → PrimitiveSpec), and
@@ -250,6 +258,10 @@ class MainWindow(QMainWindow):
         self._on_marker: set[str] = set()         # placed keys on a loose marker (follow it)
         self._planning: dict = {}
         self._placing: str | None = None          # "start" / "goal" while placing one
+        # Points of interest: on loose markers (name → xyz, follows the
+        # marker), and the current ones (those + rigid bodies named POI_<name>)
+        self._pois: dict[str, tuple] = {}
+        self._poi_points: dict = {}
         self._colours: dict[str, str] = {}        # colours chosen in the app (name → #hex)
         self._selected_obstacle: str | None = None   # when exactly one is selected
         self._selection: list[str] = []             # all selected (Ctrl / Shift + click)
@@ -384,6 +396,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._boundary_section)
 
         self._obstacle_table = ObstacleTable(self)
+        self._obstacle_table.names_elsewhere = lambda: (
+            set(self._pois) | set(self._poi_points) | set(LABELS.values()))
         self._obstacle_table.setMinimumHeight(170)
         self._obstacle_table.selection_changed.connect(self._on_obstacles_selected)
         self._obstacle_table.name_changed.connect(self._on_obstacle_renamed)
@@ -456,6 +470,7 @@ class MainWindow(QMainWindow):
         self._guide_panel = GuidePanel(self)
         self._guide_panel.make_requested.connect(self._on_make_primitive)
         self._guide_panel.point_requested.connect(self._on_guide_point)
+        self._guide_panel.poi_requested.connect(self._on_guide_poi)
         self._primitive_panel = PrimitivePanel(self)
         self._primitive_panel.spec_changed.connect(self._on_primitive_changed)
         self._primitive_panel.ceiling_changed.connect(self._on_to_ceiling)
@@ -492,6 +507,9 @@ class MainWindow(QMainWindow):
         self._planning_panel.place_requested.connect(self._on_place_point)
         self._planning_panel.clear_requested.connect(self._on_clear_point)
         self._planning_panel.position_edited.connect(self._on_point_edited)
+        self._planning_panel.poi_renamed.connect(self._on_poi_renamed)
+        self._planning_panel.poi_cleared.connect(self._on_poi_cleared)
+        self._planning_panel.poi_markers_toggled.connect(self._viewport.set_poi_markers_visible)
         self._planning_section = self._section("Path planning", "planning", self._planning_panel)
         layout.addWidget(self._planning_section)
 
@@ -750,6 +768,8 @@ class MainWindow(QMainWindow):
         self._planning_section.setVisible(not recon)
         self._planning_panel.show_points(self._planning,
                                          editable=(live or mock) and not viewing and not recon)
+        self._planning_panel.show_pois(self._poi_points,
+                                       editable=(live or mock) and not viewing and not recon)
         # (also when its frame could not be built, to switch it back to solid)
         sel = self._selected_obstacle
         many = len(self._selection) > 1 and all(n in self._hulls for n in self._selection)
@@ -815,8 +835,10 @@ class MainWindow(QMainWindow):
         self._selected_obstacle = None
         self._selection      = []
         self._loose, self._guides, self._selected_guide = [], [], None
+        self._poi_markers    = []
         self._body_markers   = {}
         self._planning       = {}
+        self._poi_points     = {}
         self._boundary       = None
         self._session        = None
         self._obstacle_table.clear()
@@ -893,7 +915,8 @@ class MainWindow(QMainWindow):
         self._hulls   = dict(session.hulls)
         self._fill_colours(self._hulls)
         self._planning = dict(session.planning)
-        self._show_pins(self._planning)
+        self._poi_points = dict(session.pois)
+        self._show_pins(self._planning, self._poi_points)
         self._boundary = session.boundary
         self._obstacle_table.update_from_hulls(
             self._hulls, session.bodies, marker_counts=session.marker_counts,
@@ -1036,6 +1059,19 @@ class MainWindow(QMainWindow):
             if now is not None and p is not None:
                 pins[key] = (now, STATUS_COLOURS[p.state], False)
                 guides.append((now, saved.position))
+        live_pois = poi_points(bodies)
+        for name, saved in self._recon_session.pois.items():
+            pins[f"poi:{name}_target"] = (saved.position, to_rgb(POI_COLOUR), True)
+            p = placements.get(name)
+            now = None
+            if saved.source == MARKER:
+                if p is not None and p.move is not None:
+                    now = tuple(np.subtract(saved.position, p.move))
+            elif name in live_pois:
+                now = live_pois[name].position
+            if now is not None and p is not None:
+                pins[f"poi:{name}"] = (now, STATUS_COLOURS[p.state], False)
+                guides.append((now, saved.position))
         self._viewport.set_pins(pins, guides)
 
     def _add_extra_hulls(self, bodies: list, placements: dict):
@@ -1151,7 +1187,8 @@ class MainWindow(QMainWindow):
         self._follow_points()
         self._planning = planning_points(self._world_frame.rigid_bodies, self._placed,
                                          self._on_marker)
-        self._show_pins(self._planning)
+        self._poi_points = poi_points(self._world_frame.rigid_bodies, self._pois)
+        self._show_pins(self._planning, self._poi_points)
 
         self._hulls = build_all_hulls(obstacle_bodies, self._shapes, self._extrude_spin.value())
         # Bodies that could not become obstacles (untracked, too few markers…)
@@ -1436,17 +1473,24 @@ class MainWindow(QMainWindow):
 
     def _update_guides(self):
         """
-        The loose markers that are guides: on the floor, not a rigid body's,
-        not used — by a cylinder / box, or as a wall's corner.
+        The loose markers that are guides (on the floor, not a rigid body's,
+        on no object) and POI markers (the others, not a rigid body's) — not
+        used: by a cylinder / box, as a wall's corner, by a start / goal / POI.
         """
         taken = [(*spec.centre, 0.0) for spec in self._primitives.values()]
         taken += [(*self._placed[k][:2], 0.0) for k in self._on_marker]
         taken += [(*p, 0.0) for spec in self._walls.values() for p in spec.points]
+        taken += [(*p[:2], 0.0) for p in self._pois.values()]
         outlines = [n for n in self._body_markers if n.lower() != BOUNDARY_BODY_NAME]
-        self._guides = guide_points(self._loose, self._body_markers, outlines, taken)
+        self._guides, self._poi_markers = sort_markers(
+            self._loose, self._body_markers, outlines, taken)
         if self._selected_guide is not None:
-            self._selected_guide = nearest(self._selected_guide, self._guides, FOLLOW_M)
-        self._viewport.set_guides(self._guides, self._selected_guide)
+            self._selected_guide = nearest(self._selected_guide,
+                                           self._guides + self._poi_markers, FOLLOW_M)
+        self._viewport.set_guides(self._guides, self._selected_guide, self._poi_markers)
+
+    def _is_poi_marker(self, point) -> bool:
+        return point is not None and tuple(point) in self._poi_markers
 
     def _on_guide_clicked(self, point):
         """A click on a guide in the 3D view (or None: elsewhere)."""
@@ -1465,7 +1509,7 @@ class MainWindow(QMainWindow):
         self._obstacle_table.blockSignals(False)
         self._viewport.set_selected([])
         self._viewport.set_guides(self._guides, self._selected_guide)
-        self._guide_panel.show_guide(point)
+        self._guide_panel.show_guide(point, poi_only=self._is_poi_marker(point))
         self._props_stack.setVisible(True)
         self._show_page(self._guide_panel)
         self._update_ui_state()
@@ -1473,7 +1517,7 @@ class MainWindow(QMainWindow):
     def _on_make_primitive(self, kind: str):
         """Guide panel → Cylinder / Box: place one on the selected guide."""
         point = self._selected_guide
-        if point is None:
+        if point is None or self._is_poi_marker(point):
             return
         name = self._new_wall_name(kind)
         self._primitives[name] = PrimitiveSpec(kind, point[:2])
@@ -1488,7 +1532,8 @@ class MainWindow(QMainWindow):
         point = self._selected_guide
         if point is None:
             return
-        z = self._placed.get(key, (0.0, 0.0, 0.0))[2]
+        raised = self._is_poi_marker(point)            # on an object: at the marker's height
+        z = float(point[2]) if raised else self._placed.get(key, (0.0, 0.0, 0.0))[2]
         self._placed[key] = (float(point[0]), float(point[1]), z)
         self._on_marker.add(key)
         self._selected_guide = None
@@ -1496,14 +1541,71 @@ class MainWindow(QMainWindow):
         self._set_status(f"{LABELS[key]} on the marker at ({point[0]:.2f}, {point[1]:.2f}) — "
                          "set its height under Path planning.")
 
+    def _on_guide_poi(self):
+        """Guide panel → POI: a point of interest on the selected marker (it follows it)."""
+        point = self._selected_guide
+        if point is None:
+            return
+        name = self._new_poi_name()
+        self._pois[name] = tuple(float(v) for v in point)
+        self._selected_guide = None
+        self._rebuild_geometry()
+        self._set_status(f"Added {name} on the marker at ({point[0]:.2f}, {point[1]:.2f}, "
+                         f"{point[2]:.2f}) — rename it under Path planning.")
+
+    def _names_in_use(self) -> set[str]:
+        """Obstacle, wall, cylinder / box, start / goal and POI names (they must differ)."""
+        return (set(self._hulls) | set(self._walls) | set(self._primitives)
+                | set(self._skipped_bodies) | set(LABELS.values())
+                | set(self._pois) | set(self._poi_points))
+
+    def _new_poi_name(self) -> str:
+        taken = {n.lower() for n in self._names_in_use()}
+        n = 1
+        while f"poi_{n}" in taken:
+            n += 1
+        return f"POI_{n}"
+
+    def _on_poi_renamed(self, old: str, new: str):
+        """Path planning: a POI on a marker renamed (names must differ from all others)."""
+        if old not in self._pois:
+            return
+        if not new:
+            problem = "a name is needed"
+        elif new.lower() in {n.lower() for n in self._names_in_use() - {old}}:
+            problem = f"“{new}” is already used"
+        else:
+            problem = None
+        if problem:
+            self._set_status(f"Not renamed: {problem}.")
+        else:
+            self._pois = {(new if n == old else n): p for n, p in self._pois.items()}
+            self._rebuild_geometry()
+            self._set_status(f"Renamed '{old}' → '{new}'")
+        self._update_ui_state()
+
+    def _on_poi_cleared(self, name: str):
+        """Path planning → Clear: remove a POI on a marker (the marker is free again)."""
+        if self._pois.pop(name, None) is not None:
+            self._rebuild_geometry()
+            self._set_status(f"Removed {name}.")
+
     def _follow_points(self) -> bool:
-        """Start / goal on a loose marker: move with it (if seen). True if one moved."""
+        """
+        Start / goal / POIs on a loose marker: move with it (if seen) — a POI
+        its height too. True if one moved.
+        """
         moved = False
         for key in self._on_marker:
             x, y, z = self._placed[key]
             m = nearest((x, y), self._loose, FOLLOW_M)
             if m is not None and np.hypot(m[0] - x, m[1] - y) > 0.005:
                 self._placed[key] = (m[0], m[1], z)
+                moved = True
+        for name, p in self._pois.items():
+            m = nearest(p, self._loose, FOLLOW_M)
+            if m is not None and np.linalg.norm(np.subtract(m, p)) > 0.005:
+                self._pois[name] = tuple(m)
                 moved = True
         return moved
 
@@ -1522,9 +1624,10 @@ class MainWindow(QMainWindow):
         """
         loose = [m.as_tuple() for m in world.loose_markers]
         self._remember_body_markers(world.rigid_bodies)
-        if len(loose) == len(self._loose) and all(
-                nearest(p, self._loose, 0.005) is not None for p in loose):
-            return                                           # the same markers
+        if len(loose) == len(self._loose) and (not loose or np.all(np.linalg.norm(
+                np.subtract(np.asarray(loose)[:, None], np.asarray(self._loose)[None]),
+                axis=2).min(axis=1) <= 0.005)):
+            return                                           # the same markers (a POI: z too)
         self._loose = loose
         changed = False
         for name, spec in self._primitives.items():
@@ -1564,9 +1667,11 @@ class MainWindow(QMainWindow):
     # Start / goal for path planning
     # ------------------------------------------------------------------
 
-    def _show_pins(self, points: dict):
-        self._viewport.set_pins({k: (p.position, to_rgb(PLANNING_COLOURS[k]), False)
-                                 for k, p in points.items()})
+    def _show_pins(self, points: dict, pois: dict | None = None):
+        pins = {k: (p.position, to_rgb(PLANNING_COLOURS[k]), False) for k, p in points.items()}
+        pins.update({f"poi:{n}": (p.position, to_rgb(POI_COLOUR), False)
+                     for n, p in (pois or {}).items()})
+        self._viewport.set_pins(pins)
 
     def _on_place_point(self, key: str):
         """Path planning → Place: one click on the floor."""
@@ -1765,7 +1870,8 @@ class MainWindow(QMainWindow):
         # Update poses in viewport without rebuilding hulls
         world = convert_frame(latest, z_up=self._radio_zup.isChecked())
         self._viewport.update_poses(world.rigid_bodies)
-        self._show_pins(planning_points(world.rigid_bodies, self._placed, self._on_marker))
+        self._show_pins(planning_points(world.rigid_bodies, self._placed, self._on_marker),
+                        poi_points(world.rigid_bodies, self._pois))
         self._refresh_loose(world)
 
     # ------------------------------------------------------------------
@@ -1823,6 +1929,7 @@ class MainWindow(QMainWindow):
                 boundary        = self._boundary,
                 rigid_bodies    = self._current_bodies(),
                 planning        = self._planning,
+                pois            = self._poi_points,
                 z_up            = self._radio_zup.isChecked(),
                 wall_height     = (
                     self._ceiling_spin.value()

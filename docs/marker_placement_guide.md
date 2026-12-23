@@ -153,6 +153,24 @@ body is known by its name and followed live, while a single marker is known
 only by its position — keep it well away from other loose markers, and use
 it only for a start or goal that does not move.
 
+## Points of interest (optional)
+
+A point of interest (POI) is a named point — a charger, a shelf, a
+checkpoint. Mark it the same way as the start and goal:
+
+- **A small plate** (3 markers) defined in Motive as a rigid body named
+  **POI_\<name\>**, e.g. `POI_charger`, with its pivot at the point. The
+  most reliable choice: known by its name and followed live.
+- **A single marker**, anywhere it is seen: on the floor, on an obstacle,
+  or on a stand. In the tool, click it, then **POI**, and give it a name.
+  Its height is the marker's own.
+
+A single marker on an obstacle must stay **more than 3 cm from the
+obstacle's own markers**. Closer, the tool takes it for one of them (a
+rigid body that loses tracking streams its markers as loose ones), and
+Motive may too. A marker on an obstacle or above the floor is never a
+guide: it can only be a start, goal or POI.
+
 ## Interest area markers (optional)
 
 To limit the boundary to part of the room (an "interest area") instead of

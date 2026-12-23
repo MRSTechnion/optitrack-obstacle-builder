@@ -23,6 +23,8 @@ Generic by design (modern Gazebo: Fortress, Garden, Harmonic, …):
     visual and collision, at its world pose.
   - Boundary: the floor polygon as a visual-only overlay (it is the
     floor, not an obstacle) and, if exported, the walls as solid models.
+  - Start, goal and points of interest: a ball on a pole, visual only
+    (named after them; never collided with).
   - A ground plane at Z = 0 (optional) and a directional light.
 
 With base_world, the obstacles are added to a copy of an existing world
@@ -48,7 +50,7 @@ from pathlib import Path
 from scipy.spatial.transform import Rotation
 
 from ..colours import PALETTE, default_colour, normalise, to_rgb
-from ..planning import COLOURS
+from ..planning import COLOURS, POI_COLOUR, POINTS
 from ..scene.scene_writer import load_scene
 
 logger = logging.getLogger(__name__)
@@ -161,9 +163,14 @@ def build_world_xml(
             collision_uris=[uri(p) for p in model.get("parts", [])],
         )
 
-    for key, point in (scene.get("planning") or {}).items():
-        _add_point_marker(world, _unique(key, used), point["position"],
-                          to_rgb(COLOURS.get(key, "#FFFFFF")))
+    saved = scene.get("planning") or {}
+    for key in POINTS:                                  # start / goal
+        if key in saved:
+            _add_point_marker(world, _unique(key, used), saved[key]["position"],
+                              to_rgb(COLOURS[key]))
+    for point in saved.get("pois") or []:               # points of interest
+        _add_point_marker(world, _unique(_sdf_name(point["name"]), used), point["position"],
+                          to_rgb(POI_COLOUR), radius=0.05)
 
     rec = scene.get("boundary")
     if boundary and rec:
@@ -237,14 +244,14 @@ def _add_static_mesh_model(world, name, xyz, rpy, mesh_uri, *, rgba, collision,
         ET.SubElement(vis, "cast_shadows").text = "false"
 
 
-def _add_point_marker(world, name, position, rgb):
-    """Start / goal: a ball on a thin pole down to the floor — seen, never collided with."""
+def _add_point_marker(world, name, position, rgb, radius=0.08):
+    """Start / goal / POI: a ball on a thin pole down to the floor — seen, never collided with."""
     x, y, z = position
     model = ET.SubElement(world, "model", name=name)
     ET.SubElement(model, "static").text = "true"
     ET.SubElement(model, "pose").text = _fmt(x, y, 0, 0, 0, 0)
     link = ET.SubElement(model, "link", name="link")
-    shapes = [("ball", (0, 0, z), "sphere", {"radius": "0.08"})]
+    shapes = [("ball", (0, 0, z), "sphere", {"radius": _fmt(radius)})]
     if z > 0.1:
         shapes.append(("pole", (0, 0, z / 2), "cylinder", {"radius": "0.01", "length": _fmt(z)}))
     for vis_name, (px, py, pz), kind, dims in shapes:

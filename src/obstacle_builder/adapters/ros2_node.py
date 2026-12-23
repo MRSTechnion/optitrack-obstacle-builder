@@ -18,8 +18,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from ..colours import to_rgb
 from ..geometry.transform import convert_frame
-from ..planning import COLOURS, LABELS
-from .ros2 import LivePoseTracker, SceneContent, SceneObject, read_octomap_file
+from ..planning import COLOURS, LABELS, POI_COLOUR
+from .ros2 import LivePoseTracker, SceneContent, SceneObject, read_octomap_file, topic_name
 
 logger = logging.getLogger(__name__)
 
@@ -88,12 +88,23 @@ class ObstacleNode(Node):
         self._point_pubs = {key: self.create_publisher(PoseStamped, f"~/{key}", LATCHED)
                             for key in content.planning}
         self._publish_points()
+        self._poi_pubs = {}                     # points of interest (latched)
+        used = set()
+        for name in content.pois:
+            topic = base = topic_name(name)
+            k = 2
+            while topic in used:
+                topic, k = f"{base}_{k}", k + 1
+            used.add(topic)
+            self._poi_pubs[name] = self.create_publisher(PoseStamped, f"~/pois/{topic}", LATCHED)
+        self._publish_pois()
 
         self._tracker = None
         if client is not None:
             poses = {o.name: (o.position, o.orientation) for o in content.obstacles}
             poses.update({LABELS[k]: (content.planning[k], (0.0, 0.0, 0.0, 1.0))
                           for k in content.tracked_points})
+            poses.update({n: (content.pois[n], (0.0, 0.0, 0.0, 1.0)) for n in content.tracked_pois})
             self._tracker = LivePoseTracker(poses)
             self.create_timer(1.0 / rate_hz, self._follow_live_poses)
             if self._octomap_pub is not None:
@@ -103,6 +114,7 @@ class ObstacleNode(Node):
         self.get_logger().info(
             f"Publishing {len(content.obstacles)} obstacles, {len(content.walls)} walls"
             f"{', ' + ' and '.join(content.planning) if content.planning else ''}"
+            f"{f', {len(content.pois)} POIs' if content.pois else ''}"
             f"{', OctoMap' if self._octomap_pub else ''}"
             f"{', MoveIt scene' if self._scene_pub else ''} in frame '{frame_id}'"
             f"{' (live)' if client is not None else ''}"
@@ -155,6 +167,20 @@ class ObstacleNode(Node):
             label.text = LABELS[key]
             arr.markers.append(label)
 
+        r, g, b = to_rgb(POI_COLOUR)
+        for i, (name, pos) in enumerate(self._content.pois.items()):
+            m = self._header_marker("pois", i, Marker.SPHERE)
+            m.pose = _pose(pos, (0, 0, 0, 1))
+            m.scale.x = m.scale.y = m.scale.z = 0.1
+            m.color = ColorRGBA(r=r, g=g, b=b, a=1.0)
+            arr.markers.append(m)
+            label = self._header_marker("poi_names", i, Marker.TEXT_VIEW_FACING)
+            label.pose = _pose((pos[0], pos[1], pos[2] + 0.15), (0, 0, 0, 1))
+            label.scale.z = 0.1
+            label.color = ColorRGBA(r=1.0, g=1.0, b=1.0, a=1.0)
+            label.text = name
+            arr.markers.append(label)
+
         floor = self._content.floor_polygon
         if floor is not None and len(floor):
             m = self._header_marker("boundary", 0, Marker.LINE_STRIP)
@@ -187,15 +213,25 @@ class ObstacleNode(Node):
         return scene
 
     def point_msg(self, key: str) -> PoseStamped:
+        return self._pose_msg(self._content.planning[key])
+
+    def poi_msg(self, name: str) -> PoseStamped:
+        return self._pose_msg(self._content.pois[name])
+
+    def _pose_msg(self, position) -> PoseStamped:
         msg = PoseStamped()
         msg.header.frame_id = self._frame_id
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.pose = _pose(self._content.planning[key], (0.0, 0.0, 0.0, 1.0))
+        msg.pose = _pose(position, (0.0, 0.0, 0.0, 1.0))
         return msg
 
     def _publish_points(self, keys=None) -> None:
         for key in (self._content.planning if keys is None else keys):
             self._point_pubs[key].publish(self.point_msg(key))
+
+    def _publish_pois(self, names=None) -> None:
+        for name in (self._content.pois if names is None else names):
+            self._poi_pubs[name].publish(self.poi_msg(name))
 
     def _octomap_msg(self):
         tree_id, res, data = read_octomap_file(self._content.octomap_path)
@@ -227,6 +263,10 @@ class ObstacleNode(Node):
         for key in points:
             self._content.planning[key] = tuple(moved[LABELS[key]][0])
         self._publish_points(points)
+        pois = [n for n in self._content.tracked_pois if n in moved]
+        for name in pois:
+            self._content.pois[name] = tuple(moved[name][0])
+        self._publish_pois(pois)
         self._markers_pub.publish(self.markers())
         if self._scene_pub is not None:
             self._scene_pub.publish(self.planning_scene(

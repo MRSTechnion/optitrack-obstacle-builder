@@ -15,6 +15,9 @@ simulators that change the compiler's meshdir, such as Crazyflow. MuJoCo
 builds the convex hull of the vertices, which is exact here: every hull and
 wall panel is convex.
 
+The start, goal and points of interest are sites (named after them): seen,
+never in contact.
+
 Without a base scene the file is a complete scene: a floor plane at Z = 0,
 a light, and the obstacles. With base_scene, the obstacles are added to a
 copy of an existing MJCF scene instead, keeping everything in it (options,
@@ -35,7 +38,7 @@ from pathlib import Path
 import numpy as np
 
 from ..colours import to_rgb
-from ..planning import COLOURS
+from ..planning import COLOURS, POI_COLOUR
 from ..scene.scene_writer import load_session
 from .gazebo import _PALETTE, _VIRTUAL_ALPHA, _sdf_name, _unique
 
@@ -104,6 +107,9 @@ def write_mjcf(
     for key, point in loaded.planning.items():    # start / goal: sites, never in contact
         ET.SubElement(worldbody, "site", name=_unique(key, used), type="sphere", size="0.06",
                       pos=_fmt(*point.position), rgba=_fmt(*to_rgb(COLOURS[key]), 1.0))
+    for name, point in loaded.pois.items():       # points of interest: sites too
+        ET.SubElement(worldbody, "site", name=_unique(name, used), type="sphere", size="0.04",
+                      pos=_fmt(*point.position), rgba=_fmt(*to_rgb(POI_COLOUR), 1.0))
 
     if walls and loaded.boundary is not None:
         for j, (verts, _faces) in enumerate(loaded.boundary.wall_meshes):

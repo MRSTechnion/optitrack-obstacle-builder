@@ -15,14 +15,18 @@ match the OptiTrack origin in your TF tree):
   ~/start, ~/goal  geometry_msgs/PoseStamped — the start and goal for path
              planning, if the session has them (position; orientation is
              identity). Also drawn in the markers.
+  ~/pois/<name>  geometry_msgs/PoseStamped — each point of interest, the
+             same way (its name made a valid topic name: e.g. "shelf 2" →
+             ~/pois/shelf_2). Also drawn, with its name, in the markers.
 
-Markers, the OctoMap, start and goal are latched (transient local):
+Markers, the OctoMap, start, goal and POIs are latched (transient local):
 subscribers that start later still receive them.
 
 With --live the node also connects to Motive (NatNet) and moves each obstacle
 to the live pose of the rigid body with the same name, so obstacles moved
 after export are followed — and the start and goal, if they were tracked
-(rigid bodies named Start / Goal). Shapes stay as exported. The OctoMap is not
+(rigid bodies named Start / Goal), and the POIs that were tracked (rigid
+bodies named POI_<name>). Shapes stay as exported. The OctoMap is not
 updated live: it shows the saved poses.
 
 This module has no ROS imports, so it is usable (and tested) without ROS;
@@ -73,6 +77,8 @@ class SceneContent:
     octomap_path:  Path | None
     planning:      dict[str, tuple[float, float, float]] = field(default_factory=dict)
     tracked_points: set[str] = field(default_factory=set)   # start / goal to follow live
+    pois:          dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    tracked_pois:  set[str] = field(default_factory=set)    # POIs to follow live
 
 
 _WALL_RGBA = (0.70, 0.70, 0.75, 0.5)
@@ -109,7 +115,16 @@ def scene_content(session: LoadedSession | Path | str, *, walls: bool = True,
         obstacles, wall_objs, floor, bt if octomap and bt.exists() else None,
         planning       = {k: p.position for k, p in s.planning.items()},
         tracked_points = {k for k, p in s.planning.items() if p.source == "tracked"},
+        pois           = {n: p.position for n, p in s.pois.items()},
+        tracked_pois   = {n for n, p in s.pois.items() if p.source == "tracked"},
     )
+
+
+def topic_name(name: str) -> str:
+    """A POI name as a ROS topic name part: letters, digits, _ (not first a digit)."""
+    out = "".join(c if c.isascii() and (c.isalnum() or c == "_") else "_" for c in name.strip())
+    out = "_".join(part for part in out.split("_") if part) or "poi"
+    return f"_{out}" if out[0].isdigit() else out
 
 
 def read_octomap_file(path: Path | str) -> tuple[str, float, bytes]:

@@ -15,7 +15,9 @@ The start and goal for path planning (planning.py), when they were tracked
 at export, are targets too — by position only (they are points). So are
 cylinders and boxes on a loose marker (geometry.primitive), and a start or
 goal on one: matched to the loose marker nearest their saved one (within
-SEARCH_M), seen from above.
+SEARCH_M), seen from above. Points of interest too: a tracked one (a rigid
+body named POI_<name>) by its name, one on a marker by the nearest marker —
+its height counts, as a POI may be on an object.
 
 Distances are measured at the centre of the obstacle's hull, not at the
 rigid body's pivot, so "move 12 cm" is about the object itself. The saved
@@ -59,6 +61,7 @@ class Target:
     centre:      np.ndarray                              # hull centre, body frame
     position_only: bool = False                         # a point (start / goal): no angle
     on_marker:   bool = False                            # on a loose marker (cylinder, box, point)
+    match_z:     bool = False                            # on a marker, height too (a POI)
 
     def centre_world(self, position=None, orientation=None) -> np.ndarray:
         """The hull centre in the world, at the saved pose or the given one."""
@@ -106,6 +109,12 @@ def targets_from_session(session: LoadedSession) -> dict[str, Target]:
             targets[name] = Target(name, tuple(point.position), (0.0, 0.0, 0.0, 1.0),
                                    np.zeros(3), position_only=True,
                                    on_marker=point.source == MARKER)
+    for name, point in getattr(session, "pois", {}).items():
+        if name not in targets:                         # (names are unique when exported)
+            marker = point.source == MARKER
+            targets[name] = Target(name, tuple(point.position), (0.0, 0.0, 0.0, 1.0),
+                                   np.zeros(3), position_only=True, on_marker=marker,
+                                   match_z=marker)
     return targets
 
 
@@ -140,7 +149,8 @@ def check_placement(
             out[name] = Placement(name, State.MISSING)
             continue
         marker = free.pop(i)
-        move = np.array([t.position[0] - marker[0], t.position[1] - marker[1], 0.0])
+        move = np.array([t.position[0] - marker[0], t.position[1] - marker[1],
+                         t.position[2] - marker[2] if t.match_z else 0.0])
         ok = np.linalg.norm(move) <= position_tol
         out[name] = Placement(name, State.PLACED if ok else State.MISPLACED, move, 0.0)
     for name, t in targets.items():

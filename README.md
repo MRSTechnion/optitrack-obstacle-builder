@@ -70,8 +70,8 @@ Before connecting, check these in Motive:
 
 - **Publish only the relevant rigid bodies.** In the Assets pane, enable
   streaming only for the rigid bodies that are obstacles for this session
-  (plus `boundary`, if you mark an interest area, and `Start` / `Goal` for
-  path planning — see below). Every other published rigid body with visible
+  (plus `boundary`, if you mark an interest area, `Start` / `Goal` for
+  path planning and `POI_<name>` points of interest — see below). Every other published rigid body with visible
   markers becomes an obstacle in the export.
 - **Empty rigid bodies are ignored.** A rigid body that is published but has no
   visible markers (e.g. a drone's asset while the drone is not in the volume)
@@ -116,7 +116,8 @@ which says where each comes from:
 - **on a marker** — click a guide (a loose marker on the floor, see
   [Loose markers](#loose-markers-guides-cylinders-and-boxes)), then
   **Start** or **Goal** under Properties. x and y follow the marker; set z
-  under Path planning;
+  under Path planning. On a POI marker (on an object or above the floor),
+  z starts at the marker's height;
 - **none** — none of these.
 
 A placed point, or one on a marker, wins over a tracked one; **Clear**
@@ -136,6 +137,42 @@ and exported as markers that never collide (Gazebo), sites (MuJoCo) and
 `--goal` are left out. Reconstruction guides tracked ones back into place
 like obstacles (by position), and ones on a marker by the loose marker
 nearest their saved place.
+
+### Points of interest
+
+A **point of interest** (POI) is a named point a robot or planner may need
+to know about: a charger, a shelf, a checkpoint. POIs are not ordered and
+are never obstacles. They are listed under **Path planning → Points of
+interest** and shown in the 3D view as purple pins. Each one is either:
+
+- **tracked** — a rigid body named **POI_\<name\>** in Motive (any case,
+  e.g. `POI_charger`), followed live like the start and goal. Rename it in
+  Motive;
+- **on a marker** — click a loose marker in the 3D view, then **POI**
+  under Properties. It is named `POI_1`, `POI_2`, …: type another name in
+  its box and press Enter (names must differ from all obstacles and
+  points). It follows the marker, its height included; **Clear** removes
+  it.
+
+A POI marks something real, so it cannot be placed by clicking on the
+floor: it should be checked in the room. As with the start and goal, a
+rigid body is more reliable than a single marker.
+
+**POI markers.** A loose marker on an object (inside a rigid body's
+outline seen from above) or above the floor is not a guide, but it can
+still be a point: a POI marker. It shows in the 3D view as a light purple
+ring at its height, with a dotted line down to the floor (**POI markers**
+under Path planning hides them). Clicking one offers only **Start**,
+**Goal** and **POI**. A marker within 3 cm of a rigid body's own markers
+is never used: that is how the tool tells apart a rigid body that briefly
+loses tracking. Keep a POI marker a few centimetres away from the body's
+markers, which also keeps Motive from taking it for one of them.
+
+POIs are saved in `scene.json` (`"planning"` → `"pois"`) and exported as
+markers that never collide (Gazebo), sites (MuJoCo) and one `PoseStamped`
+topic each (ROS 2). Reconstruction checks tracked ones by name and ones on
+a marker by the loose marker nearest their saved place — height included,
+so a POI moved from a table to the floor below shows as out of place.
 
 ## Outlines on the floor (extruded obstacles)
 
@@ -179,15 +216,18 @@ interacts with should be a proper rigid body (3+ markers).
   that moves a little (within 3 cm), and stays where it was last seen if
   the marker is hidden. **Delete** (or the Delete key) makes the marker a
   guide again.
-- **Start or goal.** Click a guide, then **Start** or **Goal**: the point
-  for path planning, on the marker (see
-  [Start and goal](#start-and-goal-path-planning) — a rigid body is more
+- **Start, goal or POI.** Click a guide, then **Start**, **Goal** or
+  **POI**: a point for path planning, on the marker (see
+  [Start and goal](#start-and-goal-path-planning) and
+  [Points of interest](#points-of-interest) — a rigid body is more
   reliable).
 
 A loose marker counts only once it has stayed still for a second, below
 10 cm, and not next to (or inside the outline of) a rigid body — so a hand
 near the markers, or a rigid body that briefly loses tracking (its markers
-then stream as loose ones), does not make guides.
+then stream as loose ones), does not make guides. A still marker on an
+object or above the floor is a
+[POI marker](#points-of-interest) instead: for points only.
 
 ## Gates and hoops (frame obstacles)
 
@@ -552,6 +592,7 @@ obstacle-builder-ros2 ~/scenes/session_20261112_103000 --live   # follow Motive
 | `/planning_scene` | `moveit_msgs/PlanningScene` (diff) | each obstacle and wall as a collision object (mesh), for MoveIt's `move_group` |
 | `/obstacle_builder/octomap` | `octomap_msgs/Octomap` | the session's `octomap.bt`, if it was written |
 | `/obstacle_builder/start`, `/obstacle_builder/goal` | `geometry_msgs/PoseStamped` | the start and goal for path planning, if the session has them (position; orientation is identity); `--live` follows tracked ones |
+| `/obstacle_builder/pois/<name>` | `geometry_msgs/PoseStamped` | each point of interest, the same way; its name made a valid topic name (e.g. `shelf 2` → `pois/shelf_2`), and drawn with its name in the markers |
 
 Everything is in the frame given by `--frame-id` (default `map`), which
 must match the OptiTrack origin in your TF tree.

@@ -3,13 +3,16 @@ Panels for loose markers (loose_markers.py) and the cylinders and boxes
 placed on them (geometry.primitive).
 
     GuidePanel     : a guide clicked in the 3D view — make it a cylinder or
-                     box, or put the start / goal on it
+                     box, or put the start / goal or a point of interest on
+                     it (a POI marker, on an object or above the floor:
+                     points only)
     PrimitivePanel : a cylinder's / box's size, height (the session's or its
                      own, or to the ceiling), its marker, delete
 
 Signals:
     GuidePanel.make_requested(kind: str)
     GuidePanel.point_requested(key: str)          # planning.START / GOAL
+    GuidePanel.poi_requested()
     PrimitivePanel.spec_changed(spec: PrimitiveSpec)
     PrimitivePanel.ceiling_changed(on: bool)
     PrimitivePanel.delete_requested()
@@ -54,6 +57,7 @@ class GuidePanel(QWidget):
 
     make_requested  = pyqtSignal(str)
     point_requested = pyqtSignal(str)
+    poi_requested   = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -65,7 +69,9 @@ class GuidePanel(QWidget):
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         layout.addWidget(note)
-        row = QHBoxLayout()
+        self._make_row = make = QWidget()
+        row = QHBoxLayout(make)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("Make it a:"))
         for kind, tip in ((CYLINDER, "A cylinder standing on the floor, centred on the marker"),
                           (BOX, "A box standing on the floor, centred on the marker")):
@@ -73,19 +79,36 @@ class GuidePanel(QWidget):
             b.setToolTip(tip)
             b.clicked.connect(lambda _c=False, k=kind: self.make_requested.emit(k))
             row.addWidget(b)
-        layout.addLayout(row)
+        layout.addWidget(make)
         row = QHBoxLayout()
         row.addWidget(QLabel("Use as:"))
+        self._point_buttons = []
         for key in POINTS:
             b = QPushButton(LABELS[key])
-            b.setToolTip(f"The {LABELS[key].lower()} for path planning, on this marker "
-                         "(it follows the marker; set its height under Path planning)")
             b.clicked.connect(lambda _c=False, k=key: self.point_requested.emit(k))
             row.addWidget(b)
+            self._point_buttons.append((key, b))
+        b = QPushButton("POI")
+        b.setToolTip("A point of interest on this marker: name it under Path planning "
+                     "(it follows the marker, its height too)")
+        b.clicked.connect(self.poi_requested)
+        row.addWidget(b)
         layout.addLayout(row)
 
-    def show_guide(self, point: tuple):
-        self._where.setText(f"Guide at x {point[0]:.2f}, y {point[1]:.2f} m")
+    def show_guide(self, point: tuple, poi_only: bool = False):
+        """A guide, or (poi_only) a POI marker: on an object or above the floor."""
+        if poi_only:
+            self._where.setText(f"POI marker at x {point[0]:.2f}, y {point[1]:.2f}, "
+                                f"z {point[2]:.2f} m — on an object or above the floor: "
+                                "a start, goal or POI only")
+        else:
+            self._where.setText(f"Guide at x {point[0]:.2f}, y {point[1]:.2f} m")
+        self._where.setWordWrap(True)
+        self._make_row.setVisible(not poi_only)
+        height = "at the marker's height" if poi_only else "set its height under Path planning"
+        for key, b in self._point_buttons:
+            b.setToolTip(f"The {LABELS[key].lower()} for path planning, on this marker "
+                         f"(it follows the marker; {height})")
 
 
 class PrimitivePanel(QWidget):

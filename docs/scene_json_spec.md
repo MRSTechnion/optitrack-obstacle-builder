@@ -21,7 +21,7 @@ orientations and meshes in a session use it. The
 
 ```json
 {
-  "version": "1.3",
+  "version": "1.4",
   "convention": "z_up",
   "origin": "optitrack",
   "units": "metres",
@@ -178,6 +178,21 @@ in the tool) or `marker` (on a single loose marker: x and y are the
 marker's, z was set in the tool; a fixed point, not followed live). Position only: x and y matter most; use your own height if z
 does not suit your robot. They are not models: no STL, never obstacles.
 
+### Points of interest (`planning.pois`, version 1.4)
+
+```json
+"planning": {"pois": [{"name": "POI_charger", "position": [1.0, 2.0, 0.3],  "source": "tracked"},
+                      {"name": "shelf",       "position": [0.4, 1.5, 0.75], "source": "marker"}]}
+```
+
+Named points a robot or planner may need, in no particular order; the key
+is missing when there are none. `name` is unique within the session (and
+differs from every model's name). `source` is `tracked` (a rigid body named
+`POI_<name>` in Motive; `name` is the rigid body's name) or `marker` (a
+single loose marker, its height included; a fixed point, not followed
+live). Not models either: no STL, never obstacles. Readers of earlier
+versions can skip the key: `start` and `goal` are unchanged.
+
 ## Ceiling and floor (`ceiling_m`, `to_ceiling`, `to_floor`)
 
 `ceiling_m` (top level) is the room's ceiling height in metres, or `null`. A
@@ -240,6 +255,8 @@ lists the topics.
 | `boundary.wall_extrusion.stl_files` | markers (ns `walls`) and collision objects `boundary_wall_N`, in the world frame |
 | `boundary.floor_polygon` | a closed `LINE_STRIP` marker (ns `boundary`) |
 | `octomap.bt` next to scene.json | `octomap_msgs/Octomap` (binary) |
+| `planning.start`, `planning.goal` | `~/start`, `~/goal` (`PoseStamped`), and a sphere with a label (ns `planning`, `planning_names`) |
+| `planning.pois[]` | `~/pois/<name>` (`PoseStamped`; the name made a valid topic name), and a sphere with its name (ns `pois`, `poi_names`) |
 
 To build your own messages, note that `quaternion` is `[x, y, z, w]`,
 the same order as `geometry_msgs/Quaternion`'s fields.
@@ -255,6 +272,7 @@ session folder stays self-contained. `gz sim <session>/world.sdf` runs it.
 | each `models[]` entry | a static `<model>` named after it (sanitised to letters, digits, `_`, `-`; made unique), its STL as both `<visual>` and `<collision>` mesh, `<pose>` = `position` + `quaternion` as fixed-axis roll-pitch-yaw |
 | `boundary.stl` | `boundary_floor`: visual only (semi-transparent, 1 mm above the ground) — the floor is not an obstacle |
 | `boundary.wall_extrusion.stl_files` | `boundary_wall_N`: solid static models |
+| `planning.start`, `planning.goal`, `planning.pois[]` | a static `<model>` named after it (`start`, `goal`, the POI's name sanitised): a ball on a pole down to the floor, visual only |
 
 Also added: a ground plane at Z = 0 and a directional light. The world has no
 `<plugin>` elements, so Gazebo loads its default systems; it is SDF 1.8, for
@@ -273,6 +291,7 @@ writes `mujoco.xml` next to `scene.json`.
 | each `models[]` entry | a `<body>` in the world body (static) named after it, `pos` = `position`, `quat` = `quaternion` reordered to MuJoCo's `w x y z`; one mesh `<geom>` whose `<mesh>` lists the STL's vertices inline (MuJoCo uses their convex hull, which is the hull itself) |
 | `boundary.wall_extrusion.stl_files` | `boundary_wall_N` bodies, the same way, in the world frame |
 | `boundary.stl` | not used. The floor polygon is the planning area, not a solid. |
+| `planning.start`, `planning.goal`, `planning.pois[]` | a `<site>` (sphere) named `start`, `goal` or the POI's name: seen, never in contact |
 
 Also added: a floor plane at Z = 0 and a light. With `--base-scene FILE`,
 the bodies and meshes are added to a copy of that scene, and its own

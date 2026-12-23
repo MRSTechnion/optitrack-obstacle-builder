@@ -77,6 +77,9 @@ class ObstacleTable(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(0, len(self._COLUMNS), parent)
+        # Names used by things not in the table (e.g. points of interest),
+        # which an obstacle cannot be renamed to (compared ignoring case)
+        self.names_elsewhere = lambda: set()
 
         self.setHorizontalHeaderLabels(self._COLUMNS)
         self.horizontalHeader().setSectionResizeMode(
@@ -290,7 +293,8 @@ class ObstacleTable(QTableWidget):
             return
 
         # Check for duplicate names
-        if new_name in self._name_to_row:
+        if new_name in self._name_to_row or new_name.lower() in {
+                n.lower() for n in self.names_elsewhere()}:
             self.blockSignals(True)
             item.setText(old_name)
             self.blockSignals(False)
