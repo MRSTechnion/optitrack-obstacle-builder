@@ -681,6 +681,6 @@ world. See `docs/scene_json_spec.md`.
 
 ## Supported platforms
 
-- Ubuntu 20.04+
-- macOS 12+
-- Windows 10+
+Tested (CI) on **Ubuntu** with Python 3.10, 3.11 and 3.12 — e.g. Ubuntu
+22.04 with ROS 2 Humble. macOS and Windows are not tested: they may work,
+but nothing checks it.

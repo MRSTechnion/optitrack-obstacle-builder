@@ -8,10 +8,13 @@ on:
 
 jobs:
   test:
+    # Ubuntu only: that is what the lab uses (ROS 2 Humble on 22.04 has
+    # Python 3.10). Add macos-latest / windows-latest back to `os` if the
+    # tool is used there.
     strategy:
       fail-fast: false   # report every OS/Python combination, not just the first failure
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12"]
 
     runs-on: ${{ matrix.os }}
